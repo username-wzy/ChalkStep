@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CoachApiError,
   describeCoachError,
+  getCoachLog,
   requestCoachTurn,
   resolveChatEndpoint,
 } from "./client";
@@ -294,11 +295,12 @@ describe("requestCoachTurn protocol repair", () => {
     expect(retryBody.messages[2].content).toHaveLength(2000);
   });
 
-  it("mentions the QA restrictions in the repair instruction", async () => {
-    const eraseReply = JSON.stringify({
-      say: "先擦掉再看。",
+  it("mentions the QA rules in the repair instruction", async () => {
+    const badReply = JSON.stringify({
+      say: "先说三点。",
       ops: [
         { type: "erase", ids: ["r1"] },
+        { type: "add_ellipse", x: 100, y: 100, w: 160, h: 70, color: "#e03131" },
         { type: "add_text", x: 10, y: 10, text: "a", color: "#e03131" },
       ],
     });
@@ -309,7 +311,7 @@ describe("requestCoachTurn protocol repair", () => {
         { type: "add_text", x: 120, y: 190, text: "越界", color: "#e03131" },
       ],
     });
-    const fetchImpl = createFetch(completion(eraseReply), completion(fixed));
+    const fetchImpl = createFetch(completion(badReply), completion(fixed));
     const result = await requestCoachTurn({
       settings: REMOTE,
       context: makeCtx({ phase: "qa", question: "这里对吗？" }),
@@ -321,6 +323,44 @@ describe("requestCoachTurn protocol repair", () => {
     expect(retryBody.messages[3].content).toContain("erase");
     expect(retryBody.messages[3].content).toContain("#e03131");
     expect(retryBody.messages[3].content).toContain("done");
+  });
+
+  it("accepts erase-only replies in QA without a repair round-trip", async () => {
+    const reply = JSON.stringify({
+      say: "旧的批注我先擦掉。",
+      ops: [{ type: "erase", ids: ["q_old"] }],
+      stage: "答疑",
+    });
+    const fetchImpl = createFetch(completion(reply));
+    const result = await requestCoachTurn({
+      settings: REMOTE,
+      context: makeCtx({ phase: "qa", question: "还是不懂" }),
+      fetchImpl,
+    });
+    expect(fetchImpl.mock.calls).toHaveLength(1);
+    expect(result.ops).toEqual([{ type: "erase", ids: ["q_old"] }]);
+  });
+
+  it("logs protocol diagnostics in a browser session and keeps a ring buffer", async () => {
+    const g = globalThis as { window?: unknown };
+    const hadWindow = "window" in g;
+    const previous = g.window;
+    g.window = {};
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const good = JSON.stringify({ say: "好了，先看这里。", ops: [RECT] });
+      const fetchImpl = createFetch(completion("不是 JSON，只是随口一答"), completion(good));
+      const result = await requestCoachTurn({ settings: REMOTE, context: makeCtx(), fetchImpl });
+      expect(result.say).toBe("好了，先看这里。");
+      expect(warnSpy).toHaveBeenCalled();
+      const entry = getCoachLog().find((item) => item.event.includes("未通过校验"));
+      expect(entry).toBeTruthy();
+      expect(entry?.detail?.raw).toBe("不是 JSON，只是随口一答");
+    } finally {
+      warnSpy.mockRestore();
+      if (hadWindow) g.window = previous;
+      else delete g.window;
+    }
   });
 
   it("coerces the second reply when it is still not strictly valid", async () => {

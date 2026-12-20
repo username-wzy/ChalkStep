@@ -263,7 +263,7 @@ interface OpOutcome {
   warnings: string[];
 }
 
-function normalizeOp(raw: unknown, index: number, qa: boolean): OpOutcome {
+function normalizeOp(raw: unknown, index: number): OpOutcome {
   const issues: string[] = [];
   const warnings: string[] = [];
   const label = `第 ${index} 个操作`;
@@ -406,11 +406,9 @@ function normalizeOp(raw: unknown, index: number, qa: boolean): OpOutcome {
     return { op, issues, warnings };
   }
 
-  // erase
-  if (qa) {
-    issues.push(`${label}：答疑模式不允许 erase`);
-    return { op: null, issues, warnings };
-  }
+  // erase: allowed in both modes. During QA the adapter only removes
+  // coach/QA elements from the temporary branch view and never touches the
+  // user's red pen or the saved main-line frames.
   const ids: string[] = [];
   const collect = (value: unknown) => {
     if (typeof value !== "string") return;
@@ -497,7 +495,7 @@ function normalizeTurn(raw: unknown, options: ParseCoachOptions, mode: Normalize
     const limit = mode === "strict" ? Math.min(rawOps.length, MAX_OPS) : rawOps.length;
     for (let i = 0; i < limit; i++) {
       if (ops.length >= MAX_OPS) break;
-      const outcome = normalizeOp(rawOps[i], i + 1, qa);
+      const outcome = normalizeOp(rawOps[i], i + 1);
       warnings.push(...outcome.warnings);
       if (outcome.issues.length > 0) {
         if (mode === "strict") errors.push(...outcome.issues);

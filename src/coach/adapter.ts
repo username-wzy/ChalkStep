@@ -789,13 +789,11 @@ export function applyCoachOps(
         continue;
       }
       const id = raw.trim();
+      // Already erased directly or cascaded from an earlier id in this op.
+      if (erasedCoachIds.has(id)) continue;
       const target = nodes.get(id);
       if (!target) {
         warnings.push(`${where}：找不到要擦除的 "${id}"，已忽略`);
-        continue;
-      }
-      if (mode === "qa" && target.source !== SOURCE_QA) {
-        warnings.push(`${where}：答疑模式不能擦除主线元素 "${id}"，已忽略`);
         continue;
       }
       const queue: string[] = [id];
@@ -804,7 +802,6 @@ export function applyCoachOps(
         if (erasedCoachIds.has(cur)) continue;
         const node = nodes.get(cur);
         if (!node) continue;
-        if (mode === "qa" && node.source !== SOURCE_QA) continue;
         erasedCoachIds.add(cur);
         nodes.delete(cur);
         // Cascade: arrows that start or end at the erased node go too.
@@ -812,7 +809,6 @@ export function applyCoachOps(
           if (other.kind !== "arrow") continue;
           if (other.mainElements.length === 0) continue;
           if (other.from === cur || other.to === cur) {
-            if (mode === "qa" && other.source !== SOURCE_QA) continue;
             queue.push(other.id);
           }
         }

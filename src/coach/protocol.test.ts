@@ -403,19 +403,24 @@ describe("parseCoachReply (strict)", () => {
     }
   });
 
-  it("qa mode forbids erase and strips done with a warning", () => {
+  it("qa mode allows erase and strips done with a warning", () => {
     const withErase = parseCoachReply(
-      json({ say: "擦掉", ops: [{ type: "erase", ids: ["r1"] }] }),
+      json({ say: "擦掉旧的批注。", ops: [{ type: "erase", ids: ["r1"] }] }),
       { mode: "qa" },
     );
-    expect(withErase.ok).toBe(false);
-    expect(withErase.errors.join()).toContain("erase");
+    expect(withErase.ok).toBe(true);
+    expect(withErase.errors).toEqual([]);
+    expect(withErase.turn?.ops).toEqual([{ type: "erase", ids: ["r1"] }]);
 
     const erasePlusText = parseCoachReply(
       json({ say: "边擦边写", ops: [{ type: "erase", ids: ["r1"] }, { type: "add_text", x: 10, y: 10, text: "a" }] }),
       { mode: "qa" },
     );
-    expect(erasePlusText.ok).toBe(false);
+    expect(erasePlusText.ok).toBe(true);
+    expect(erasePlusText.turn?.ops).toEqual([
+      { type: "erase", ids: ["r1"] },
+      { type: "add_text", x: 10, y: 10, text: "a" },
+    ]);
 
     const withDone = parseCoachReply(
       json({ say: "答疑", ops: [{ type: "add_text", x: 10, y: 10, text: "a", color: "#e03131" }], done: true }),
@@ -554,10 +559,10 @@ describe("coerceCoachTurn", () => {
     });
   });
 
-  it("qa mode drops erase ops during coercion", () => {
+  it("qa mode keeps erase ops during coercion", () => {
     expect(
-      coerceCoachTurn({ say: "圈这里", ops: [{ type: "erase", ids: ["r1"] }] }, { mode: "qa" }),
-    ).toBeNull();
+      coerceCoachTurn({ say: "擦掉旧的。", ops: [{ type: "erase", ids: ["r1"] }] }, { mode: "qa" }),
+    ).toEqual({ say: "擦掉旧的。", ops: [{ type: "erase", ids: ["r1"] }] });
 
     const mixed = coerceCoachTurn(
       {
@@ -572,7 +577,10 @@ describe("coerceCoachTurn", () => {
     );
     expect(mixed).toEqual({
       say: "圈这里",
-      ops: [{ type: "add_ellipse", x: 100, y: 100, w: 160, h: 70, color: "#e03131" }],
+      ops: [
+        { type: "add_ellipse", x: 100, y: 100, w: 160, h: 70, color: "#e03131" },
+        { type: "erase", ids: ["r1"] },
+      ],
     });
   });
 });

@@ -557,7 +557,9 @@ export default function App() {
         dimExisting: false,
       });
       const qaInfo: QaInfo = {
-        baseElements,
+        // Keep coach elements erased during this QA branch erased across
+        // follow-ups; the saved main-line frame stays untouched.
+        baseElements: removeQaElements(result.elements),
         frameIndex: cur,
         step: currentFrame.step,
         round: 1,
@@ -665,7 +667,7 @@ export default function App() {
       });
       const nextQa: QaInfo = {
         ...qaNow,
-        baseElements: newBase,
+        baseElements: removeQaElements(result.elements),
         round: qaRound,
         say: turn.say,
         stage: turn.stage,

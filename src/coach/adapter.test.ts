@@ -629,22 +629,30 @@ describe("applyCoachOps qa mode", () => {
     expect(byCoachId(backToMain.elements, "m_next")).toHaveLength(1);
   });
 
-  it("ignores erase of main-line elements in qa mode, but can erase its own qa ops", () => {
-    const board = mainBoard();
-    const tryErase = applyCoachOps(board, makeTurn([{ type: "erase", ids: ["p2", "a1", "note"] }]), {
+  it("qa mode can erase main-line elements inside the branch view and its own qa ops, but never user red pen", () => {
+    const red = redStroke("red-x", 500, 400, [[0, 0], [20, 20]]);
+    const board = [...mainBoard(), red];
+    const res = applyCoachOps(board, makeTurn([{ type: "erase", ids: ["p2", "a1", "note", "red-x"] }]), {
       mode: "qa",
       qaRound: 1,
       dimExisting: false,
     });
-    expect(tryErase.warnings.length).toBe(3);
-    expect(tryErase.warnings.every((w) => w.includes("不能擦除主线元素"))).toBe(true);
-    expect(tryErase.elements.length).toBe(board.length);
-    for (const id of ["p2", "a1", "note"]) {
-      expect(byCoachId(tryErase.elements, id).length).toBeGreaterThan(0);
-    }
+    // p2 (+ label), its arrow a1 (+ label) and note are gone from the QA view.
+    expect(byCoachId(res.elements, "p2")).toHaveLength(0);
+    expect(byCoachId(res.elements, "a1")).toHaveLength(0);
+    expect(byCoachId(res.elements, "note")).toHaveLength(0);
+    // untouched main element and the user's red pen survive.
+    expect(byCoachId(res.elements, "p4")).toHaveLength(2);
+    expect(res.elements.some((e) => asAny(e).id === "red-x")).toBe(true);
+    expect(res.warnings).toHaveLength(1);
+    expect(res.warnings[0]).toContain("red-x");
 
+    // the saved main board is never mutated by a QA erase.
+    expect(byCoachId(board, "p2")).toHaveLength(2);
+
+    const base = mainBoard();
     const selfErase = applyCoachOps(
-      board,
+      base,
       makeTurn([
         { type: "add_text", id: "q_tmp", x: 400, y: 300, text: "临时", fontSize: 20, color: RED_PEN_COLOR },
         { type: "erase", ids: ["q_tmp"] },
@@ -653,7 +661,7 @@ describe("applyCoachOps qa mode", () => {
     );
     expect(selfErase.warnings).toEqual([]);
     expect(byCoachId(selfErase.elements, "q_tmp")).toHaveLength(0);
-    expect(selfErase.elements.length).toBe(board.length);
+    expect(selfErase.elements.length).toBe(base.length);
   });
 
   it("never erases user red pen in main mode", () => {

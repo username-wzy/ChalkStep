@@ -100,12 +100,14 @@ describe("buildSystemPrompt", () => {
     expect(main).not.toContain("禁止 erase");
   });
 
-  it("qa mode enforces red pen, forbids erase and done, and points at red marks", () => {
+  it("qa mode enforces red pen, allows erase for its own notes, forbids done, and points at red marks", () => {
     expect(qa).toContain("【答疑模式】");
     expect(qa).toContain("已挂起");
     expect(qa).toContain("不推进主线");
     expect(qa).toContain("所有笔迹必须用红色 #e03131");
-    expect(qa).toContain("禁止 erase");
+    expect(qa).not.toContain("禁止 erase");
+    expect(qa).toContain("也可以 erase");
+    expect(qa).toContain("用户红笔");
     expect(qa).toContain('不要输出 "done": true');
     expect(qa).toContain("红笔圈画");
     expect(qa).toContain("截图");

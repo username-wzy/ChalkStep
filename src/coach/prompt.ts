@@ -62,7 +62,7 @@ const QA_BLOCK = `【答疑模式】
 - 先读 question，再结合 board、red_marks 和附带的画板截图；有截图就看清楚红圈圈住的是哪个元素，在它旁边就地作答。
 - 本回合最多 1~2 笔，所有笔迹必须用红色 #e03131：先用 add_ellipse 圈住或 add_arrow 指向相关位置，再配一句极短文字（≤12 字），或直接就地写批注。
 - red_marks 不为空时，尽量在红笔圈画的区域附近就地批注（点出圈里的关键、补个数字或符号）；用户没有红笔圈画，就在与问题最相关的元素旁或右下空白处简短批注。
-- 禁止 erase，不许擦任何主线元素；不要输出 "done": true。
+- 需要时也可以 erase：可以擦掉自己前面画得多余或不合适的红笔批注；用户红笔、擦不到的 id 会被系统忽略，别反复试。不要输出 "done": true。
 - 不要重复 qa_history 里说过的回答，追问就接着上一轮说。答完即停，等用户继续追问或回到主线。`;
 
 /** Builds the system prompt for either the main line or a QA interruption. */
@@ -152,7 +152,7 @@ function composeUserPrompt(ctx: CoachRequestContext, hasImage: boolean): string 
 
   lines.push(
     isQa
-      ? "只输出一个 JSON 对象：只回答 question，不推进主线；所有笔迹用 #e03131，最多 1~2 笔，禁止 erase，不要输出 done；不要重复 qa_history 里已经说过的回答。"
+      ? "只输出一个 JSON 对象：只回答 question，不推进主线；所有笔迹用 #e03131，最多 1~2 笔，可 erase 自己多余的批注，不要输出 done；不要重复 qa_history 里已经说过的回答。"
       : "只输出一个 JSON 对象：直接落下一笔，不提问、不输出选项；say ≤40 字，ops 1~2 个，不要重复 recent_says 里的话；箭头只能连画板已有 id 或本回合新增的 id。",
   );
 

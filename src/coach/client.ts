@@ -16,6 +16,52 @@ import { buildCoachMessages } from "./prompt";
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_DETAIL_LENGTH = 300;
 const MAX_RETRY_RAW_LENGTH = 2000;
+const MAX_LOG_ENTRIES = 40;
+const MAX_LOG_RAW_LENGTH = 600;
+
+/* ------------------------------------------------------------------ */
+/* Diagnostics                                                          */
+/* ------------------------------------------------------------------ */
+
+export interface CoachLogEntry {
+  at: string;
+  event: string;
+  detail?: Record<string, unknown>;
+}
+
+const logEntries: CoachLogEntry[] = [];
+
+function diagnosticsEnabled(): boolean {
+  // Unit tests run in Node; browser sessions get the log in DevTools.
+  return typeof window !== "undefined";
+}
+
+function logCoach(
+  level: "info" | "warn" | "error",
+  event: string,
+  detail?: Record<string, unknown>,
+): void {
+  if (!diagnosticsEnabled()) return;
+  const entry: CoachLogEntry = {
+    at: new Date().toISOString(),
+    event,
+    ...(detail ? { detail } : {}),
+  };
+  logEntries.push(entry);
+  if (logEntries.length > MAX_LOG_ENTRIES) logEntries.shift();
+  const prefix = `[ChalkStep] ${event}`;
+  if (level === "error") console.error(prefix, detail ?? "");
+  else if (level === "warn") console.warn(prefix, detail ?? "");
+  else console.info(prefix, detail ?? "");
+}
+
+/** Recent request diagnostics, newest last (also mirrored to the console). */
+export function getCoachLog(): CoachLogEntry[] {
+  return logEntries.map((entry) => ({
+    ...entry,
+    ...(entry.detail ? { detail: { ...entry.detail } } : {}),
+  }));
+}
 
 export class CoachApiError extends Error {
   kind: CoachErrorKind;
@@ -145,7 +191,7 @@ function buildRepairInstruction(errors: string[], mode: "main" | "qa"): string {
       : "1. 回复不符合教练协议";
   const rules =
     mode === "qa"
-      ? "say 必填且 ≤40 字；ops 为 1~2 个合法操作，全部用 #e03131，禁止 erase，不要输出 done。"
+      ? "say 必填且 ≤40 字；ops 为 1~2 个合法操作，全部用 #e03131，可 erase 自己多余的批注，不要输出 done。"
       : "say 必填且 ≤40 字；ops 为 1~2 个合法操作。";
   return [
     "你上一条回复没有通过协议校验，问题：",
@@ -260,6 +306,10 @@ export async function requestCoachTurn(args: RequestCoachTurnArgs): Promise<Coac
       } catch {
         rawBody = "";
       }
+      logCoach("error", "模型服务返回 HTTP 错误", {
+        status: response.status,
+        body: snippetOf(rawBody, MAX_LOG_RAW_LENGTH),
+      });
       throw buildHttpError(response.status, rawBody);
     }
 
@@ -267,10 +317,15 @@ export async function requestCoachTurn(args: RequestCoachTurnArgs): Promise<Coac
     try {
       payload = await response.json();
     } catch {
+      logCoach("error", "模型服务返回的不是 JSON", { status: response.status });
       throw new CoachApiError("protocol", "模型服务返回的不是合法 JSON", { status: response.status });
     }
     const content = extractContent(payload);
     if (content === null || !content.trim()) {
+      logCoach("error", "模型服务没有返回 choices[0].message.content", {
+        status: response.status,
+        body: snippetOf(JSON.stringify(payload), MAX_LOG_RAW_LENGTH),
+      });
       throw new CoachApiError("protocol", "模型服务没有返回 choices[0].message.content", {
         status: response.status,
       });
@@ -282,6 +337,12 @@ export async function requestCoachTurn(args: RequestCoachTurnArgs): Promise<Coac
     const first = await callCompletion(baseMessages);
     const firstParsed = parseCoachReply(first.raw, { mode });
     if (firstParsed.ok && firstParsed.turn) return firstParsed.turn;
+
+    logCoach("warn", "教练回复未通过校验，发起纠正重试", {
+      mode,
+      errors: firstParsed.errors,
+      raw: snippetOf(first.raw, MAX_LOG_RAW_LENGTH),
+    });
 
     // One repair round-trip with the model's bad reply and the exact errors.
     const repairMessages: ChatMessage[] = [
@@ -295,7 +356,23 @@ export async function requestCoachTurn(args: RequestCoachTurnArgs): Promise<Coac
 
     // Still not valid: try to salvage what the model actually sent.
     const rescued = coerceCoachTurn(second.raw, { mode });
-    if (rescued) return rescued;
+    if (rescued) {
+      logCoach("warn", "纠正后仍不合规，已兜底修复", {
+        mode,
+        errors: secondParsed.errors,
+        raw: snippetOf(second.raw, MAX_LOG_RAW_LENGTH),
+        rescuedSay: rescued.say,
+      });
+      return rescued;
+    }
+
+    logCoach("error", "教练回复两次都不符合协议", {
+      mode,
+      firstErrors: firstParsed.errors,
+      secondErrors: secondParsed.errors,
+      firstRaw: snippetOf(first.raw, MAX_LOG_RAW_LENGTH),
+      secondRaw: snippetOf(second.raw, MAX_LOG_RAW_LENGTH),
+    });
 
     const detailText = (secondParsed.errors.length > 0 ? secondParsed.errors : firstParsed.errors).join("; ");
     const opts: { status: number; detail?: string } = { status: second.status };
