@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.shots/
+*.local
+*.tsbuildinfo
+.DS_Store
+.workbuddy/
