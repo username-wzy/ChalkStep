@@ -663,6 +663,8 @@ function normalizeTurn(raw: unknown, options: ParseCoachOptions, mode: Normalize
   const warnings: string[] = [];
   const allowEmptyOps = options.allowEmptyOps === true;
   const qa = options.mode === "qa";
+  // QA annotations stay surgical: at most 2 red marks per answer.
+  const maxOps = qa ? 2 : MAX_OPS;
 
   if (!isRecord(raw)) {
     return { turn: null, errors: ["回复不是一个 JSON 对象"], warnings };
@@ -705,21 +707,21 @@ function normalizeTurn(raw: unknown, options: ParseCoachOptions, mode: Normalize
     } else {
       rawOps = raw.ops as unknown[];
     }
-    if (rawOps.length > MAX_OPS) {
-      const message = `ops 最多 ${MAX_OPS} 个操作（当前 ${rawOps.length} 个）`;
+    if (rawOps.length > maxOps) {
+      const message = `ops 最多 ${maxOps} 个操作（当前 ${rawOps.length} 个）`;
       if (mode === "strict") errors.push(message);
-      else warnings.push(`${message}，只保留前 ${MAX_OPS} 个`);
+      else warnings.push(`${message}，只保留前 ${maxOps} 个`);
     }
     if (rawOps.length === 0 && !allowEmptyOps) {
       const message = "ops 不能为空，至少需要 1 个操作";
       if (mode === "strict") errors.push(message);
       else warnings.push(message);
     }
-    // Strict mode already flags >2; coerce keeps scanning until two valid ops
-    // are recovered (invalid ones are skipped, never allowed to eat a slot).
-    const limit = mode === "strict" ? Math.min(rawOps.length, MAX_OPS) : rawOps.length;
+    // Strict mode already flags over-limit ops; coerce keeps scanning until
+    // maxOps valid ops are recovered (invalid ones are skipped, never eating a slot).
+    const limit = mode === "strict" ? Math.min(rawOps.length, maxOps) : rawOps.length;
     for (let i = 0; i < limit; i++) {
-      if (ops.length >= MAX_OPS) break;
+      if (ops.length >= maxOps) break;
       const outcome = normalizeOp(rawOps[i], i + 1, mode);
       warnings.push(...outcome.warnings);
       if (outcome.issues.length > 0) {

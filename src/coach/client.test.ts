@@ -9,6 +9,7 @@ import {
   resolveChatEndpoint,
 } from "./client";
 import { CoachProtocolError } from "./protocol";
+import { MAX_SAY_LENGTH } from "./types";
 import type {
   ApiSettings,
   CoachErrorKind,
@@ -272,7 +273,7 @@ describe("requestCoachTurn config validation", () => {
 
 describe("requestCoachTurn protocol repair", () => {
   it("retries once with the errors and returns the repaired reply", async () => {
-    const bad = JSON.stringify({ say: "字".repeat(45), ops: [RECT] });
+    const bad = JSON.stringify({ say: "字".repeat(MAX_SAY_LENGTH + 5), ops: [RECT] });
     const good = JSON.stringify({ say: "短句收回来。", ops: [RECT] });
     const fetchImpl = createFetch(completion(bad), completion(good));
 
@@ -290,7 +291,7 @@ describe("requestCoachTurn protocol repair", () => {
     expect(retryBody.messages[1].role).toBe("user");
     expect(retryBody.messages[2]).toEqual({ role: "assistant", content: bad });
     expect(retryBody.messages[3].role).toBe("user");
-    expect(retryBody.messages[3].content).toContain("40");
+    expect(retryBody.messages[3].content).toContain(String(MAX_SAY_LENGTH));
     expect(retryBody.messages[3].content).toContain("只返回修正后的 JSON");
     expect(retryBody.messages[3].content).toContain("say");
   });
@@ -375,7 +376,8 @@ describe("requestCoachTurn protocol repair", () => {
   it("coerces the second reply when it is still not strictly valid", async () => {
     const first = completion("抱歉，我这里没组织好。");
     const sloppy = {
-      say: "这一回合的字幕确实有点太长了，我们先把前半句保留下来，后半句干脆砍掉再看看情况。再补一句。",
+      say:
+        "这一回合的字幕确实有点太长了，我们先把前半句保留下来，后半句干脆砍掉再看看情况。".repeat(3),
       ops: [
         { ...RECT, x: 120, y: 80 },
         { type: "draw_line", x: 1 },
@@ -387,11 +389,10 @@ describe("requestCoachTurn protocol repair", () => {
 
     const result = await requestCoachTurn({ settings: REMOTE, context: makeCtx(), fetchImpl });
     expect(fetchImpl.mock.calls).toHaveLength(2);
-    expect(Array.from(result.say).length).toBeLessThanOrEqual(40);
+    expect(Array.from(result.say).length).toBeLessThanOrEqual(MAX_SAY_LENGTH);
     expect(result.say.length).toBeGreaterThan(0);
     expect(sloppy.say.startsWith(result.say)).toBe(true);
-    // Invalid draw_line is skipped; the two valid ops (rect + add_text) survive,
-    // and the third valid op is cut because only two are allowed.
+    // Invalid draw_line is skipped; the two valid ops (rect + add_text) survive.
     expect(result.ops).toHaveLength(2);
     expect(result.ops[0]).toEqual({ type: "add_rect", x: 120, y: 80, w: 160, h: 70 });
     expect(result.ops[1]).toEqual({ type: "add_text", x: 50, y: 50, text: "多余的第三笔" });
@@ -422,7 +423,7 @@ describe("requestCoachTurn protocol repair", () => {
   });
 
   it("does not coerce a first bad reply without asking the model once more", async () => {
-    const badFirst = JSON.stringify({ say: "字".repeat(41), ops: [RECT] });
+    const badFirst = JSON.stringify({ say: "字".repeat(MAX_SAY_LENGTH + 1), ops: [RECT] });
     const stillBad = JSON.stringify({ say: "好", ops: [] });
     const fetchImpl = createFetch(completion(badFirst), completion(stillBad));
     const error = await catchError(
@@ -914,7 +915,7 @@ describe("requestCoachPlan", () => {
     const sloppy = {
       title: "题".repeat(20),
       steps: [
-        { say: "字".repeat(48), ops: [{ ...PLAN_TXT }] }, // say too long -> truncated
+        { say: "字".repeat(MAX_SAY_LENGTH + 5), ops: [{ ...PLAN_TXT }] }, // say too long -> truncated
         { say: "", ops: [{ ...PLAN_TXT }] }, // invalid step -> skipped
         { say: "第二句。", ops: [{ ...PLAN_TXT }] },
         { say: "第三句。", ops: [{ ...PLAN_TXT }] },
@@ -925,7 +926,7 @@ describe("requestCoachPlan", () => {
     const result = await requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl });
     expect(fetchImpl.mock.calls).toHaveLength(2);
     expect(result.steps).toHaveLength(4);
-    expect(Array.from(result.steps[0].say).length).toBeLessThanOrEqual(40);
+    expect(Array.from(result.steps[0].say).length).toBeLessThanOrEqual(MAX_SAY_LENGTH);
     expect(Array.from(result.title ?? "").length).toBe(16);
     expect(result.steps[3].done).toBe(true);
     expect(result.steps[0].done).toBeUndefined();
@@ -935,7 +936,7 @@ describe("requestCoachPlan", () => {
     const steps = Array.from({ length: 5 }, (_, i) => ({
       say:
         i === 0
-          ? "第一句明显超过四十个字的上限，模型经常会写这么长，所以本地截断之后继续使用。"
+          ? "第一句明显超过了字幕的字数上限，模型经常会写这么长，所以本地先截断之后继续使用。".repeat(2)
           : `第 ${i + 1} 句。`,
       ops: [{ ...PLAN_TXT }],
       stage: "试错",
@@ -949,7 +950,7 @@ describe("requestCoachPlan", () => {
     expect(fetchImpl.mock.calls).toHaveLength(1);
     expect(result.title).toBe("本地修复");
     expect(result.steps).toHaveLength(5);
-    expect(Array.from(result.steps[0].say).length).toBeLessThanOrEqual(40);
+    expect(Array.from(result.steps[0].say).length).toBeLessThanOrEqual(MAX_SAY_LENGTH);
     expect(result.steps[0].done).toBeUndefined();
     expect(result.steps[4].done).toBe(true);
   });

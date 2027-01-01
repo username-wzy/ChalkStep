@@ -7,7 +7,7 @@ import {
   parseCoachPlan,
   parseCoachReply,
 } from "./protocol";
-import type { CoachTurn } from "./types";
+import { MAX_OPS, MAX_SAY_LENGTH, type CoachTurn } from "./types";
 
 const rect = { type: "add_rect", x: 100, y: 100, w: 160, h: 70 } as const;
 
@@ -132,21 +132,21 @@ describe("parseCoachReply (strict)", () => {
     expect(parseCoachReply("null").ok).toBe(false);
   });
 
-  it("rejects say longer than 40 code points", () => {
-    const exact = "字".repeat(40);
+  it("rejects say longer than MAX_SAY_LENGTH code points", () => {
+    const exact = "字".repeat(MAX_SAY_LENGTH);
     expect(parseCoachReply(json({ say: exact, ops: [rect] })).ok).toBe(true);
 
-    const tooLong = "字".repeat(41);
+    const tooLong = "字".repeat(MAX_SAY_LENGTH + 1);
     const res = parseCoachReply(json({ say: tooLong, ops: [rect] }));
     expect(res.ok).toBe(false);
     expect(res.turn).toBeNull();
     expect(res.errors.join()).toContain("say");
-    expect(res.errors.join()).toContain("40");
+    expect(res.errors.join()).toContain(String(MAX_SAY_LENGTH));
   });
 
   it("counts emoji as one code point", () => {
-    // 40 astral characters = 80 UTF-16 units, still 40 code points.
-    const say = "🧮".repeat(40);
+    // MAX_SAY_LENGTH astral characters = 2× as many UTF-16 units, still within the cap.
+    const say = "🧮".repeat(MAX_SAY_LENGTH);
     expect(parseCoachReply(json({ say, ops: [rect] })).ok).toBe(true);
   });
 
@@ -156,13 +156,11 @@ describe("parseCoachReply (strict)", () => {
     expect(parseCoachReply(json({ say: 123, ops: [rect] })).ok).toBe(false);
   });
 
-  it("rejects more than 2 ops even when empty ops are allowed", () => {
-    const res = parseCoachReply(
-      json({ say: "三笔", ops: [rect, rect, rect] }),
-      { allowEmptyOps: true },
-    );
+  it("rejects more than MAX_OPS ops even when empty ops are allowed", () => {
+    const ops = Array.from({ length: MAX_OPS + 1 }, () => rect);
+    const res = parseCoachReply(json({ say: "超量了", ops }), { allowEmptyOps: true });
     expect(res.ok).toBe(false);
-    expect(res.errors.join()).toContain("最多 2 个");
+    expect(res.errors.join()).toContain(`最多 ${MAX_OPS} 个`);
   });
 
   it("rejects empty ops unless allowEmptyOps is set", () => {
@@ -440,7 +438,7 @@ describe("parseCoachReply (strict)", () => {
   });
 
   it("collects multiple protocol errors in one pass", () => {
-    const res = parseCoachReply(json({ say: "字".repeat(50), ops: [{ type: "add_arrow", from: "a" }, { type: "nope" }] }));
+    const res = parseCoachReply(json({ say: "字".repeat(MAX_SAY_LENGTH + 10), ops: [{ type: "add_arrow", from: "a" }, { type: "nope" }] }));
     expect(res.ok).toBe(false);
     expect(res.errors.length).toBeGreaterThanOrEqual(3);
     expect(res.turn).toBeNull();
@@ -453,7 +451,7 @@ describe("coerceCoachTurn", () => {
     expect(coerceCoachTurn(raw)).toEqual({ say: "嗯", ops: [rect] });
   });
 
-  it("drops invalid ops and keeps at most the first two valid ones", () => {
+  it("drops invalid ops and keeps at most the first MAX_OPS valid ones", () => {
     const raw = {
       say: "先看 n=1。",
       ops: [
@@ -461,6 +459,8 @@ describe("coerceCoachTurn", () => {
         { ...rect, text: "第一笔" },
         { type: "add_text", x: 40, y: 40, text: "旁注", fontSize: 500 },
         { type: "add_text", x: 60, y: 60, text: "第三笔" },
+        { type: "add_text", x: 80, y: 80, text: "第四笔" },
+        { type: "add_text", x: 100, y: 100, text: "第五笔" },
       ],
       stage: "一二三四五六七八九十",
       done: "yes",
@@ -468,30 +468,34 @@ describe("coerceCoachTurn", () => {
     const turn = coerceCoachTurn(raw);
     expect(turn).not.toBeNull();
     expect(turn?.say).toBe("先看 n=1。");
-    expect(turn?.ops).toEqual([
+    const expected = [
       { type: "add_rect", x: 100, y: 100, w: 160, h: 70, text: "第一笔" },
       { type: "add_text", x: 40, y: 40, text: "旁注", fontSize: 64 },
-    ]);
+      { type: "add_text", x: 60, y: 60, text: "第三笔" },
+      { type: "add_text", x: 80, y: 80, text: "第四笔" },
+    ].slice(0, MAX_OPS);
+    expect(turn?.ops).toEqual(expected);
     expect(turn?.stage).toBe("一二三四五六七八");
     expect(turn).not.toHaveProperty("done");
   });
 
   it("truncates over-long say at a punctuation mark when possible", () => {
-    const at20 = "甲".repeat(20) + "，" + "乙".repeat(30);
-    expect(coerceCoachTurn({ say: at20, ops: [rect] })?.say).toBe("甲".repeat(20));
+    const head = MAX_SAY_LENGTH - 4;
+    const atHead = "甲".repeat(head) + "，" + "乙".repeat(MAX_SAY_LENGTH);
+    expect(coerceCoachTurn({ say: atHead, ops: [rect] })?.say).toBe("甲".repeat(head));
 
-    const at35 = "甲".repeat(35) + "。" + "乙".repeat(20);
-    const kept = coerceCoachTurn({ say: at35, ops: [rect] })?.say ?? "";
-    expect(kept).toBe("甲".repeat(35) + "。");
-    expect(Array.from(kept).length).toBeLessThanOrEqual(40);
+    const atPunct = "甲".repeat(head) + "。" + "乙".repeat(MAX_SAY_LENGTH);
+    const kept = coerceCoachTurn({ say: atPunct, ops: [rect] })?.say ?? "";
+    expect(kept).toBe("甲".repeat(head) + "。");
+    expect(Array.from(kept).length).toBeLessThanOrEqual(MAX_SAY_LENGTH);
 
-    const flat = "甲".repeat(45);
+    const flat = "甲".repeat(MAX_SAY_LENGTH + 5);
     const cut = coerceCoachTurn({ say: flat, ops: [rect] })?.say ?? "";
-    expect(Array.from(cut)).toHaveLength(40);
+    expect(Array.from(cut)).toHaveLength(MAX_SAY_LENGTH);
 
-    const long = "字".repeat(80);
+    const long = "字".repeat(MAX_SAY_LENGTH * 2);
     const result = coerceCoachTurn({ say: long, ops: [rect] });
-    expect(Array.from(result?.say ?? "").length).toBeLessThanOrEqual(40);
+    expect(Array.from(result?.say ?? "").length).toBeLessThanOrEqual(MAX_SAY_LENGTH);
     expect(result?.say.length).toBeGreaterThan(0);
   });
 
@@ -640,25 +644,26 @@ describe("parseCoachPlan", () => {
 
   it("validates every step and prefixes the step number", () => {
     const steps = fourSteps();
-    steps[1] = step("字".repeat(41));
+    steps[1] = step("字".repeat(MAX_SAY_LENGTH + 1));
     const longSay = parseCoachPlan(plan(steps));
     expect(longSay.ok).toBe(false);
     expect(longSay.errors.join()).toContain("第 2 步");
-    expect(longSay.errors.join()).toContain("40");
+    expect(longSay.errors.join()).toContain(String(MAX_SAY_LENGTH));
 
-    const threeOps = fourSteps();
-    threeOps[0] = {
+    const tooManyOps = fourSteps();
+    tooManyOps[0] = {
       say: "一笔不够。",
-      ops: [
-        { type: "add_text", x: 1, y: 1, text: "a" },
-        { type: "add_text", x: 2, y: 2, text: "b" },
-        { type: "add_text", x: 3, y: 3, text: "c" },
-      ],
+      ops: Array.from({ length: MAX_OPS + 1 }, (_, i) => ({
+        type: "add_text",
+        x: i + 1,
+        y: i + 1,
+        text: `t${i}`,
+      })),
     };
-    const opsRes = parseCoachPlan(plan(threeOps));
+    const opsRes = parseCoachPlan(plan(tooManyOps));
     expect(opsRes.ok).toBe(false);
     expect(opsRes.errors.join()).toContain("第 1 步");
-    expect(opsRes.errors.join()).toContain("最多 2");
+    expect(opsRes.errors.join()).toContain(`最多 ${MAX_OPS}`);
 
     const badOp = fourSteps();
     badOp[2] = { say: "坏操作。", ops: [{ type: "draw_line", x: 1 }] };
@@ -736,7 +741,7 @@ describe("coerceCoachPlan", () => {
       title: "题".repeat(20),
       steps: [
         { say: "", ops: goodStep("x").ops }, // empty say -> skipped
-        { say: "坏".repeat(50), ops: goodStep("x").ops }, // truncated say
+        { say: "坏".repeat(MAX_SAY_LENGTH + 10), ops: goodStep("x").ops }, // truncated say
         goodStep("第二句。", { done: true }),
         { say: "没有操作。" }, // no ops -> skipped
       ],
@@ -744,7 +749,7 @@ describe("coerceCoachPlan", () => {
     const plan = coerceCoachPlan(raw, { minSteps: 1 });
     expect(plan).not.toBeNull();
     expect(plan?.steps).toHaveLength(2);
-    expect(Array.from(plan?.steps[0].say ?? "").length).toBeLessThanOrEqual(40);
+    expect(Array.from(plan?.steps[0].say ?? "").length).toBeLessThanOrEqual(MAX_SAY_LENGTH);
     expect(plan?.steps[0].done).toBeUndefined();
     expect(plan?.steps[1].say).toBe("第二句。");
     expect(plan?.steps[1].done).toBe(true);
@@ -820,7 +825,7 @@ describe("lenient JSON handling and plan salvage", () => {
     const steps = [1, 2, 3, 4, 5].map((n) =>
       okStep(
         n === 1
-          ? "这第一句话明显超过了四十个字的上限，所以必须被截断之后才能继续使用。"
+          ? "这一句特别长，明显超过了字幕的字数上限，所以必须被截断之后才能继续使用。".repeat(2)
           : `第${n}句。`,
         n === 5 ? { done: true } : {},
       ),
@@ -828,7 +833,7 @@ describe("lenient JSON handling and plan salvage", () => {
     const trailing = '{"title":"小标题","steps":[' + steps.map((item) => JSON.stringify(item)).join(",") + ',],}';
     const plan1 = coerceCoachPlan(trailing, { minSteps: 4 });
     expect(plan1?.steps).toHaveLength(5);
-    expect(Array.from(plan1?.steps[0].say ?? "").length).toBeLessThanOrEqual(40);
+    expect(Array.from(plan1?.steps[0].say ?? "").length).toBeLessThanOrEqual(MAX_SAY_LENGTH);
     expect(plan1?.steps[4].done).toBe(true);
     expect(plan1?.steps[0].done).toBeUndefined();
 

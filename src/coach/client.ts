@@ -26,8 +26,10 @@ import type {
   ReasoningEffort,
 } from "./types";
 import {
+  MAX_OPS,
   MAX_PLAN_STEPS,
   MAX_REVISION_STEPS,
+  MAX_SAY_LENGTH,
   MIN_PLAN_STEPS,
   MIN_REVISION_STEPS,
 } from "./types";
@@ -259,7 +261,7 @@ function buildTurnRepairInstruction(errors: string[], mode: "main" | "qa"): stri
   const rules =
     mode === "qa"
       ? "say 必填且 ≤40 字；ops 为 1~2 个合法操作，全部用 #e03131，可 erase 自己多余的批注，不要输出 done。"
-      : "say 必填且 ≤40 字；ops 为 1~2 个合法操作。";
+      : `say 必填且 ≤${MAX_SAY_LENGTH} 字的完整口语短句；ops 为 1~${MAX_OPS} 个合法操作，新元素不要压住画板已有元素。`;
   return [
     "你上一条回复没有通过协议校验，问题：",
     errorList(errors),
@@ -272,8 +274,8 @@ function buildPlanRepairInstruction(errors: string[], kind: "plan" | "revision")
     "JSON 必须严格合法：不要尾逗号、不要注释、ops 必须是数组；字符串里的换行写成 \\n；不要 Markdown 代码块、不要解释，也不要重复原回复。";
   const rules =
     kind === "plan"
-      ? `只返回修正后的 JSON 对象 {"title":"…","steps":[…]}：steps 4~10 步（若上次被截断，宁可写 5~6 步）；每步 say ≤40 字（含标点）、ops 为 1~2 个合法操作；只有最后一步带 "done": true。${hygiene}`
-      : `只返回修正后的 JSON 对象 {"title":"…","steps":[…]}：steps 1~10 步，第 1 个替换步就是当前步；每步 say ≤40 字（含标点）、ops 为 1~2 个合法操作；不要擦 board 上已有的元素；只有最后一步带 "done": true。${hygiene}`;
+      ? `只返回修正后的 JSON 对象 {"title":"…","steps":[…]}：steps 4~10 步（若上次被截断，宁可写 5~6 步）；每步 say ≤${MAX_SAY_LENGTH} 字（含标点）、ops 为 1~${MAX_OPS} 个合法操作；只有最后一步带 "done": true。${hygiene}`
+      : `只返回修正后的 JSON 对象 {"title":"…","steps":[…]}：steps 1~10 步，第 1 个替换步就是当前步；每步 say ≤${MAX_SAY_LENGTH} 字（含标点）、ops 为 1~${MAX_OPS} 个合法操作；不要擦 board 上已有的元素；只有最后一步带 "done": true。${hygiene}`;
   return [
     "你上一条回复没有通过协议校验，问题：",
     errorList(errors),

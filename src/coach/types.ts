@@ -5,8 +5,10 @@ export const BOARD_WIDTH = 1000;
 export const BOARD_HEIGHT = 600;
 
 /** Hard protocol limits. */
-export const MAX_SAY_LENGTH = 40;
-export const MAX_OPS = 2;
+/** 字幕上限：够放 1~2 句完整口语，又不至于变成一段讲稿。 */
+export const MAX_SAY_LENGTH = 64;
+/** 每步一笔：一次可以画完一组相关图形（例如一排柱子）。 */
+export const MAX_OPS = 4;
 export const MIN_PLAN_STEPS = 4;
 export const MAX_PLAN_STEPS = 10;
 export const MIN_REVISION_STEPS = 1;

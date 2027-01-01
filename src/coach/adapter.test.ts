@@ -841,3 +841,153 @@ describe("cleanup helpers", () => {
     expect(asAny(coach).customData.coachId).toBe("c");
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* applyCoachOps: overlap avoidance                                     */
+/* ------------------------------------------------------------------ */
+
+describe("applyCoachOps overlap avoidance", () => {
+  type B = { x: number; y: number; w: number; h: number };
+
+  const boxesOf = (els: readonly ExcalidrawElement[]): Record<string, B> => {
+    const map: Record<string, B> = {};
+    for (const item of summarizeBoard(els)) {
+      if (item.id === "red-pen") continue;
+      map[item.id] = { x: item.x, y: item.y, w: item.w, h: item.h };
+    }
+    return map;
+  };
+
+  const overlapRatio = (a: B, b: B): number => {
+    const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+    const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+    if (ox <= 0 || oy <= 0) return 0;
+    return (ox * oy) / Math.min(a.w * a.h, b.w * b.h);
+  };
+
+  it("nudges a new text box away from a shape it would cover", () => {
+    const first = applyCoachOps([], makeTurn([{ type: "add_rect", id: "r1", x: 100, y: 100, w: 180, h: 80, text: "占位" }]), {
+      mode: "main",
+      step: 1,
+    });
+    const second = applyCoachOps(
+      first.elements,
+      makeTurn([{ type: "add_text", id: "t1", x: 120, y: 115, text: "这条批注压住了图形", fontSize: 24 }]),
+      { mode: "main", step: 2 },
+    );
+    const boxes = boxesOf(second.elements);
+    const r1 = boxes.r1 as B;
+    const t1 = boxes.t1 as B;
+    expect(overlapRatio(t1, r1)).toBeLessThanOrEqual(0.3);
+    expect(t1.x !== 120 || t1.y !== 115).toBe(true);
+  });
+
+  it("leaves text written inside a frame exactly where it was put", () => {
+    const first = applyCoachOps([], makeTurn([{ type: "add_rect", id: "frame", x: 80, y: 80, w: 400, h: 220 }]), {
+      mode: "main",
+      step: 1,
+    });
+    const second = applyCoachOps(
+      first.elements,
+      makeTurn([{ type: "add_text", id: "t1", x: 140, y: 150, text: "框里的批注", fontSize: 26 }]),
+      { mode: "main", step: 2 },
+    );
+    const t1 = boxesOf(second.elements).t1 as B;
+    expect(t1.x).toBe(140);
+    expect(t1.y).toBe(150);
+  });
+
+  it("keeps an ellipse that circles existing shapes in place", () => {
+    const first = applyCoachOps(
+      [],
+      makeTurn([
+        { type: "add_rect", id: "b1", x: 80, y: 150, w: 84, h: 72, text: "3" },
+        { type: "add_rect", id: "b2", x: 184, y: 150, w: 84, h: 72, text: "2" },
+      ]),
+      { mode: "main", step: 1 },
+    );
+    const second = applyCoachOps(
+      first.elements,
+      makeTurn([{ type: "add_ellipse", id: "g1", x: 70, y: 136, w: 204, h: 100 }]),
+      { mode: "main", step: 2 },
+    );
+    const g1 = boxesOf(second.elements).g1 as B;
+    expect(g1).toEqual({ x: 70, y: 136, w: 204, h: 100 });
+  });
+
+  it("moves a new shape that would partially cover an old one", () => {
+    const first = applyCoachOps([], makeTurn([{ type: "add_rect", id: "r1", x: 100, y: 100, w: 160, h: 80, text: "旧" }]), {
+      mode: "main",
+      step: 1,
+    });
+    const second = applyCoachOps(
+      first.elements,
+      makeTurn([{ type: "add_rect", id: "r2", x: 160, y: 120, w: 150, h: 80, text: "新" }]),
+      { mode: "main", step: 2 },
+    );
+    const boxes = boxesOf(second.elements);
+    const r1 = boxes.r1 as B;
+    const r2 = boxes.r2 as B;
+    expect(overlapRatio(r2, r1)).toBeLessThanOrEqual(0.3);
+    expect(r2.x !== 160 || r2.y !== 120).toBe(true);
+  });
+
+  it("keeps two new shapes added in the same step from overlapping each other", () => {
+    const res = applyCoachOps(
+      [],
+      makeTurn([
+        { type: "add_rect", id: "a", x: 100, y: 100, w: 140, h: 70, text: "甲" },
+        { type: "add_rect", id: "b", x: 140, y: 120, w: 140, h: 70, text: "乙" },
+      ]),
+      { mode: "main", step: 1 },
+    );
+    const boxes = boxesOf(res.elements);
+    expect(overlapRatio(boxes.a as B, boxes.b as B)).toBeLessThanOrEqual(0.3);
+  });
+
+  it("does not move QA annotations (the model points at exact spots)", () => {
+    const base = applyCoachOps([], makeTurn([{ type: "add_rect", id: "r1", x: 100, y: 100, w: 180, h: 80, text: "占位" }]), {
+      mode: "main",
+      step: 1,
+    });
+    const qa = applyCoachOps(
+      base.elements,
+      makeTurn([{ type: "add_text", id: "q1", x: 120, y: 115, text: "这里", fontSize: 22 }]),
+      { mode: "qa", qaRound: 1 },
+    );
+    const q1 = boxesOf(qa.elements).q1 as B;
+    expect(q1.x).toBe(120);
+    expect(q1.y).toBe(115);
+  });
+
+  it("labels a too-thin shape from the outside instead of dropping its text", () => {
+    const res = applyCoachOps(
+      [],
+      makeTurn([{ type: "add_rect", id: "seg", x: 80, y: 80, w: 220, h: 24, text: "条1", color: "#2f9e44" }]),
+      { mode: "main", step: 1 },
+    );
+    const parts = byCoachId(res.elements, "seg");
+    expect(parts).toHaveLength(2); // bar + label
+    const labelEl = parts.find((el) => asAny(el).customData?.part === "label");
+    expect(labelEl).toBeTruthy();
+    const label = asAny(labelEl as ExcalidrawElement);
+    expect(label.text).toBe("条1");
+    expect(label.x).toBeGreaterThanOrEqual(80 + 220); // sits to the right of the strip
+    expect(res.warnings.join()).toContain("标在图形外侧");
+  });
+
+  it("can be switched off with avoidOverlap: false", () => {
+    const first = applyCoachOps([], makeTurn([{ type: "add_rect", id: "r1", x: 100, y: 100, w: 180, h: 80 }]), {
+      mode: "main",
+      step: 1,
+    });
+    const second = applyCoachOps(
+      first.elements,
+      makeTurn([{ type: "add_text", id: "t1", x: 120, y: 115, text: "故意叠上去", fontSize: 24 }]),
+      { mode: "main", step: 2, avoidOverlap: false },
+    );
+    const t1 = boxesOf(second.elements).t1 as B;
+    expect(t1.x).toBe(120);
+    expect(t1.y).toBe(115);
+  });
+});

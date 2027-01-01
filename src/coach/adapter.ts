@@ -26,6 +26,12 @@ export interface ApplyCoachOpsOptions {
   dimExisting?: boolean;
   /** Opacity used when dimming (default 35). */
   dimOpacity?: number;
+  /**
+   * Nudge new main-line shapes / text boxes away from elements already on
+   * the board (default true). Off for QA so annotations stay where the model
+   * pointed them.
+   */
+  avoidOverlap?: boolean;
 }
 
 export interface ApplyCoachOpsResult {
@@ -685,6 +691,112 @@ export function applyCoachOps(
   const newElements: ExcalidrawElement[] = [];
   let autoIdCounter = 0;
 
+  /* 3.5 Occupancy map: new elements must not land on existing ones. */
+  const avoidOverlap = mode === "main" && opts.avoidOverlap !== false;
+  const shapeBoxes: Box[] = [];
+  const solidBoxes: Box[] = [];
+  if (avoidOverlap) {
+    for (const el of elements) {
+      if (isDeletedElement(el)) continue;
+      const src = sourceOf(el);
+      if (src !== SOURCE_COACH && src !== SOURCE_QA && src !== SOURCE_USER_RED) continue;
+      const box = elementBBox(el);
+      if (!box || box.w <= 0 || box.h <= 0) continue;
+      if (src === SOURCE_USER_RED) {
+        solidBoxes.push(box);
+        continue;
+      }
+      const cd = cdOf(el);
+      if (!cd || cd.part === "label") continue;
+      const elType = (el as AnyElement).type;
+      // Arrow bounding boxes are mostly empty space; they never block placement.
+      if (elType === "arrow" || elType === "line") continue;
+      solidBoxes.push(box);
+      if (elType === "rectangle" || elType === "ellipse") shapeBoxes.push(box);
+    }
+  }
+
+  const OVERLAP_RATIO = 0.3;
+  const placementOverlap = (a: Box, b: Box): number => {
+    const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+    const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+    return ox > 0 && oy > 0 ? ox * oy : 0;
+  };
+  const containsBox = (outer: Box, inner: Box): boolean =>
+    inner.x >= outer.x - 1 &&
+    inner.y >= outer.y - 1 &&
+    inner.x + inner.w <= outer.x + outer.w + 1 &&
+    inner.y + inner.h <= outer.y + outer.h + 1;
+
+  const collidesWithSolid = (box: Box): boolean => {
+    const area = box.w * box.h;
+    for (const other of solidBoxes) {
+      const inter = placementOverlap(box, other);
+      if (inter <= 0) continue;
+      const minArea = Math.min(area, other.w * other.h);
+      if (minArea > 0 && inter > OVERLAP_RATIO * minArea) return true;
+    }
+    return false;
+  };
+
+  /** A new shape drawn around 1–4 existing shapes is a deliberate annotation (e.g. circling two bars). */
+  const isFramingShape = (box: Box): boolean => {
+    if (shapeBoxes.length === 0) return false;
+    const area = box.w * box.h;
+    let contained = 0;
+    let containedArea = 0;
+    for (const other of shapeBoxes) {
+      const inter = placementOverlap(box, other);
+      const otherArea = other.w * other.h;
+      const minArea = Math.min(area, otherArea);
+      if (containsBox(box, other) && !containsBox(other, box)) {
+        contained += 1;
+        containedArea += otherArea;
+      } else if (inter > OVERLAP_RATIO * minArea && !containsBox(other, box)) {
+        return false; // clipped / partial overlap is a real collision
+      }
+    }
+    if (contained === 0 || contained > 4) return false;
+    return area <= containedArea * 3 + 4000;
+  };
+
+  const shapePlacementOk = (box: Box): boolean => !collidesWithSolid(box) || isFramingShape(box);
+
+  const textPlacementOk = (box: Box): boolean => {
+    for (const shape of shapeBoxes) {
+      if (containsBox(shape, box)) return true; // writing inside a frame
+    }
+    return !collidesWithSolid(box);
+  };
+
+  /** Grid search for the nearest free spot; keeps the original box if nothing fits. */
+  const findFreeBox = (initial: Box, ok: (box: Box) => boolean): Box => {
+    if (ok(initial)) return initial;
+    const offsets: Array<{ dx: number; dy: number; cost: number }> = [];
+    for (let dy = 0; dy <= 448; dy += 16) {
+      for (let dx = 0; dx <= 624; dx += 24) {
+        if (dx === 0 && dy === 0) continue;
+        for (const sx of dx === 0 ? [0] : [dx, -dx]) {
+          offsets.push({ dx: sx, dy, cost: Math.abs(sx) + dy * 1.15 });
+        }
+      }
+    }
+    offsets.sort((a, b) => a.cost - b.cost);
+    for (const { dx, dy } of offsets) {
+      const cand: Box = { ...initial, x: initial.x + dx, y: initial.y + dy };
+      if (cand.x < 8 || cand.y < 8) continue;
+      if (cand.x + cand.w > BOARD_WIDTH - 8 || cand.y + cand.h > BOARD_HEIGHT - 8) continue;
+      if (ok(cand)) return cand;
+    }
+    return initial;
+  };
+
+  const registerOccupied = (box: Box, kind: "shape" | "text") => {
+    if (!avoidOverlap) return;
+    solidBoxes.push(box);
+    if (kind === "shape") shapeBoxes.push(box);
+  };
+
   const allocateCoachId = (raw: unknown, where: string): string => {
     const hasRaw = typeof raw === "string" && raw.trim() !== "";
     let base = hasRaw ? (raw as string).trim() : "";
@@ -834,10 +946,15 @@ export function applyCoachOps(
     if (w !== rw || h !== rh) {
       warnings.push(`${where}：尺寸超出画板，已裁剪为 ${w}×${h}`);
     }
-    const x = clamp(rx, 0, BOARD_WIDTH - w);
-    const y = clamp(ry, 0, BOARD_HEIGHT - h);
+    let x = clamp(rx, 0, BOARD_WIDTH - w);
+    let y = clamp(ry, 0, BOARD_HEIGHT - h);
     if (x !== rx || y !== ry) {
       warnings.push(`${where}：位置超出画板，已移动到 (${x}, ${y})`);
+    }
+    if (avoidOverlap) {
+      const placed = findFreeBox({ x, y, w, h }, shapePlacementOk);
+      x = placed.x;
+      y = placed.y;
     }
     const stroke = resolveColor(
       op.color,
@@ -877,13 +994,39 @@ export function applyCoachOps(
       mainElements: [shapeEl],
       box: { x, y, w, h },
     });
+    registerOccupied({ x, y, w, h }, "shape");
     if (rawLabel !== undefined) {
       const fitted = fitShapeLabel(rawLabel, w, h, kind === "rect" ? 26 : 24);
+      const labelColor = mode === "qa" ? RED_PEN_COLOR : readableInk(stroke);
       if (!fitted) {
-        warnings.push(`${where}：标签放不进 ${w}×${h} 的图形内，已省略`);
+        // Thin bars (e.g. a 24px-tall "segment" strip) can never fit text
+        // inside; label them from the outside instead of dropping the label.
+        const side = layoutText(rawLabel, 20, 180);
+        let sx = x + w + 8;
+        let sy = Math.round(y + (h - side.height) / 2);
+        if (sx + side.width > BOARD_WIDTH - 8) sx = x - 8 - side.width;
+        if (sx < 8) {
+          sx = Math.round(x + (w - side.width) / 2);
+          sy = y - 6 - side.height;
+        }
+        if (sy < 8) sy = y + h + 6;
+        sx = Math.round(clamp(sx, 8, Math.max(8, BOARD_WIDTH - 8 - side.width)));
+        sy = Math.round(clamp(sy, 8, Math.max(8, BOARD_HEIGHT - 8 - side.height)));
+        warnings.push(`${where}：图形太矮放不下标签，已标在图形外侧`);
+        const sideEl = buildTextElement({
+          coachId,
+          part: "label",
+          x: sx,
+          y: sy,
+          layout: side,
+          color: labelColor,
+          align: "left",
+          groupId,
+          label: rawLabel,
+        });
+        newElements.push(sideEl as unknown as ExcalidrawElement);
         return;
       }
-      const labelColor = mode === "qa" ? RED_PEN_COLOR : readableInk(stroke);
       const lx = Math.round(x + (w - fitted.width) / 2);
       const ly = Math.round(y + (h - fitted.height) / 2);
       const labelEl = buildTextElement({
@@ -930,6 +1073,14 @@ export function applyCoachOps(
     }
     x = Math.round(x);
     y = Math.round(y);
+    if (avoidOverlap) {
+      const placed = findFreeBox(
+        { x, y, w: layout.width, h: layout.height },
+        textPlacementOk,
+      );
+      x = Math.round(placed.x);
+      y = Math.round(placed.y);
+    }
     const color = resolveColor(op.color, DEFAULT_COLORS.text, where);
     const coachId = allocateCoachId(op.id, where);
     const groupId = newGroupId();
@@ -952,6 +1103,7 @@ export function applyCoachOps(
       mainElements: [textEl],
       box: { x, y, w: layout.width, h: layout.height },
     });
+    registerOccupied({ x, y, w: layout.width, h: layout.height }, "text");
   };
 
   const handleArrow = (op: AnyElement, where: string) => {

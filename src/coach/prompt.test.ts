@@ -8,6 +8,7 @@ import {
   buildRevisionUserPrompt,
   buildSystemPrompt,
 } from "./prompt";
+import { MAX_OPS, MAX_SAY_LENGTH } from "./types";
 import type {
   ChatImagePart,
   ChatTextPart,
@@ -51,13 +52,12 @@ describe("buildSystemPrompt", () => {
   it("is a substantial Chinese persona prompt, not a bare format spec", () => {
     for (const prompt of [main, qa]) {
       expect(prompt.length).toBeGreaterThanOrEqual(600);
-      expect(prompt.length).toBeLessThanOrEqual(2600);
+      expect(prompt.length).toBeLessThanOrEqual(3000);
       expect(prompt).toContain("粉笔教练");
-      expect(prompt).toContain("痛点");
-      expect(prompt).toContain("试错");
-      expect(prompt).toContain("转向");
-      expect(prompt).toContain("≤40");
-      expect(prompt).toContain("1~2");
+      expect(prompt).toContain("真的听懂");
+      expect(prompt).toContain("电报体");
+      expect(prompt).toContain(`≤${MAX_SAY_LENGTH}`);
+      expect(prompt).toContain(`1~${MAX_OPS}`);
       expect(prompt).toContain("1000×600");
       expect(prompt).toContain("stage");
       expect(prompt).toContain("title");
@@ -298,10 +298,11 @@ describe("buildSystemPrompt: plan and revision", () => {
     expect(plan).toContain('"steps"');
     expect(plan).toContain('"title"');
     expect(plan).toContain('最后一步带 "done": true');
-    expect(plan).toContain("痛点");
-    expect(plan).toContain("试错");
-    expect(plan).toContain("转向");
-    expect(plan).toContain("≤40");
+    expect(plan).toContain("摆出数据");
+    expect(plan).toContain("撞墙");
+    expect(plan).toContain("机制");
+    expect(plan).toContain(`≤${MAX_SAY_LENGTH}`);
+    expect(plan).toContain(`1~${MAX_OPS}`);
     expect(plan).toContain("1000×600");
     expect(plan).toContain("安全边距 40");
     for (const type of ["add_rect", "add_ellipse", "add_arrow", "add_text", "erase"]) {
@@ -314,7 +315,7 @@ describe("buildSystemPrompt: plan and revision", () => {
     expect(plan).not.toContain("【答疑模式】");
     expect(plan).not.toContain("【主线模式】");
     expect(plan.length).toBeGreaterThanOrEqual(600);
-    expect(plan.length).toBeLessThanOrEqual(2800);
+    expect(plan.length).toBeLessThanOrEqual(4800);
   });
 
   it("revision mode keeps the confirmed prefix untouched and uses Q&A + old steps", () => {
@@ -332,7 +333,7 @@ describe("buildSystemPrompt: plan and revision", () => {
     expect(revision).not.toContain("【答疑模式】");
     expect(revision).not.toContain("【整堂备课模式】");
     expect(revision.length).toBeGreaterThanOrEqual(600);
-    expect(revision.length).toBeLessThanOrEqual(2800);
+    expect(revision.length).toBeLessThanOrEqual(4800);
   });
 
   it("qa prompt only reasons about the current step (no future spoilers)", () => {
