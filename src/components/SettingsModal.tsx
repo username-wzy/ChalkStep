@@ -9,7 +9,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { ApiSettings } from "../coach/types";
+import type { ApiSettings, ReasoningEffort } from "../coach/types";
 import { API_PRESETS, validateSettings } from "../lib/storage";
 
 interface SettingsModalProps {
@@ -19,11 +19,20 @@ interface SettingsModalProps {
   onSave: (next: ApiSettings) => void;
 }
 
+const REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string; tag: string }> = [
+  { value: "auto", label: "自动", tag: "auto" },
+  { value: "low", label: "低", tag: "low" },
+  { value: "medium", label: "中", tag: "medium" },
+  { value: "high", label: "高", tag: "high" },
+  { value: "max", label: "最高", tag: "max" },
+];
+
 export function SettingsModal({ open, settings, onClose, onSave }: SettingsModalProps) {
   const [baseUrl, setBaseUrl] = useState(settings.baseUrl);
   const [apiKey, setApiKey] = useState(settings.apiKey);
   const [model, setModel] = useState(settings.model);
   const [includeScreenshot, setIncludeScreenshot] = useState(settings.includeScreenshot);
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(settings.reasoningEffort ?? "auto");
   const [showKey, setShowKey] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -58,6 +67,7 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
     setBaseUrl(preset.baseUrl);
     setModel(preset.model);
     setIncludeScreenshot(preset.includeScreenshot);
+    setReasoningEffort("auto");
     setError(null);
   };
 
@@ -68,6 +78,7 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
       apiKey: apiKey.trim(),
       model: model.trim(),
       includeScreenshot,
+      reasoningEffort,
     };
     const validation = validateSettings(next);
     if (validation) {
@@ -216,6 +227,34 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
             >
               <span className="switch-thumb" />
             </button>
+          </div>
+
+          <div className="reasoning-block">
+            <div className="vision-copy">
+              <span className="field-label">推理档位</span>
+              <p className="field-hint">
+                对应请求里的 reasoning_effort。“自动”对 DeepSeek V4.1 Flash 用低档、对其他模型不传该参数；档位越高越慢、越费 token。
+              </p>
+            </div>
+            <div className="effort-row" role="radiogroup" aria-label="推理档位">
+              {REASONING_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={reasoningEffort === option.value}
+                  className={`effort-btn${reasoningEffort === option.value ? " active" : ""}`}
+                  onClick={() => {
+                    setReasoningEffort(option.value);
+                    setError(null);
+                  }}
+                  title={option.value === "auto" ? "自动选择" : `reasoning_effort: ${option.value}`}
+                >
+                  <span>{option.label}</span>
+                  <small>{option.tag}</small>
+                </button>
+              ))}
+            </div>
           </div>
 
           {error && <p className="form-error" role="alert">{error}</p>}

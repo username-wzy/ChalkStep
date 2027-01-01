@@ -9,7 +9,7 @@
 ```bash
 npm install
 npm run dev      # http://127.0.0.1:5173
-npm test         # 168 个单元测试
+npm test         # 173 个单元测试
 npm run build    # 类型检查 + 生产构建
 ```
 
@@ -23,10 +23,11 @@ npm run build    # 类型检查 + 生产构建
 | --- | --- |
 | Base URL | 例如 `https://api.openai.com/v1`；会自动补 `/chat/completions`（若已带则原样使用） |
 | API Key | 仅保存在当前浏览器的 `localStorage`（键名 `chalkstep.settings.v1`）；本地服务（`localhost` / `127.0.0.1`）可留空 |
-| 模型名 | 例如 `gpt-4o-mini`、`deepseek-chat`、`qwen-plus` |
+| 模型名 | 例如 `gpt-4o-mini`、`deepseek-flash`、`qwen-plus` |
 | 提问附上画板截图 | 开启后，每次「提问」都会把画板导出为 JPEG 连同 `red_marks` 坐标发给模型；纯文本模型请关闭 |
+| 推理档位 | 对应请求里的 `reasoning_effort`：自动 / 低 low / 中 medium / 高 high / 最高 max。自动档对 DeepSeek V4.1 Flash 用 `low`，对其他模型不传这个参数；档位越高越慢、越费 token |
 
-内置 OpenAI / DeepSeek / 通义千问预设。请求由浏览器直接发往你填写的 Base URL，不经过任何中转服务；若服务商不允许浏览器跨域（CORS），需要换用支持跨域的兼容接口或自备代理。
+内置 OpenAI / DeepSeek / 通义千问预设；DeepSeek 预设指向 `deepseek-flash`（V4.1 Flash，支持看图）。官方 API 目前可用模型名是 `deepseek-flash`、`deepseek-v4-pro`，填营销名称（如 `deepseekv4.1flash`）会返回 400。请求由浏览器直接发往你填写的 Base URL，不经过任何中转服务；若服务商不允许浏览器跨域（CORS），需要换用支持跨域的兼容接口或自备代理。
 
 ## 怎么用
 
@@ -82,7 +83,8 @@ npm run build    # 类型检查 + 生产构建
 答疑与改写之外的单个回合仍是 `{ "say": "...", "ops": [...], "stage": "答疑" }`。
 
 - **硬限制**：`steps` 4～10 步（改写段 1～10 步）；每步 `ops` 只能 1～2 个，`say` 按 Unicode 码点计数 ≤ 40，`stage` ≤ 8 字，`title` ≤ 16 字；只有最后一步带 `"done": true`。
-- **宽容解析与兜底**：模型回复允许代码块围栏、前后废话、字符串里带花括号；宽松修复可处理尾逗号、字符串内裸换行、全角结构标点、注释、`width/height` 与 op 类型别名（`rect` → `add_rect` 等）、单对象 `ops`、外层包装（`{plan:{steps}}`）与裸步骤数组。回复被 `max_tokens` 截断时，会保留 `steps` 里已写完的完整步骤继续播放；`content` 为空时会回退读取 `reasoning_content`。
+- **宽容解析与兜底**：模型回复允许代码块围栏、前后废话、字符串里带花括号；宽松修复可处理尾逗号、字符串内裸换行、全角结构标点、注释、`width/height` 与 op 类型别名（`rect` → `add_rect` 等）、单对象 `ops`、外层包装（`{plan:{steps}}`）与裸步骤数组。回复被 `max_tokens` 截断时，会保留 `steps` 里已写完的完整步骤继续播放；`content` 为空且不是被截断（`finish_reason` 不是 `length`）时会回退读取 `reasoning_content`。
+- **推理模型与预算**：`reasoning_effort` 由设置里的「推理档位」控制；自动档对 `deepseek-flash` / `deepseek-v4-pro` 用 `low`（默认 `high` 备一堂课可能思考 1 万 token、耗时约 90 秒）。QA 单回合 `max_tokens 4000`、超时 90 秒；整堂课与改写 `max_tokens 20000`、超时 300 秒。若服务不接受当前 `reasoning_effort`，会自动去掉该参数重试一次；若服务把 `max_tokens` 上限压得更低，会自动按 16000 → 8192 → 4096 → 2048 降档重试。推理模型把额度全用在思考上、没写出 `content` 时不再伪装成「不合规」，而是直接提示「推理档位太高把额度用光了，调低档位再试」。
 - **请求流程**：主线备课与改写先严格校验；不通过先做本地兜底修复（补 `done`、截 `say`、清洗坏 op），修复不出可用结果才带着具体错误让模型纠正一次；第二次仍不合规则再兜底，失败才报协议错误。答疑保持「严格校验 → 纠正一次 → 兜底修复」。
 - **原子指令**：`add_rect` / `add_ellipse`（可带内嵌标签）、`add_arrow`（用 `from` / `to` 指向逻辑 id，自动吸附到图形边缘）、`add_text`、`erase`（`ids` 数组，会级联删除附属标签和挂在被删节点上的箭头）。主线与答疑都允许 `erase`：答疑分支里的擦除只作用于当前答疑画面（连续追问保留，回到主线自动还原），用户红笔永远不会被擦掉。
 - **逻辑画板**：`1000 × 600`；所有 AI 坐标都落在这个空间，渲染前由适配器夹紧并防止越界。
@@ -97,7 +99,7 @@ npm run build    # 类型检查 + 生产构建
 
 ### 排查「回复不合规」
 
-- **界面入口**：报错 Toast 上点 **「原因」**，打开「最近发生了什么」诊断弹窗。里面列出最近 40 条内存日志（刷新即清空）：校验错误、`finishReason`（是否被 `max_tokens` 截断）、模型原始回复片段（≤ 600 字/条）、是本地兜底 / 纠正重试 / 兜底成功还是最终失败，以及 HTTP 状态与响应体片段。
+- **界面入口**：报错 Toast 上点 **「原因」**，打开「最近发生了什么」诊断弹窗。里面列出最近 40 条内存日志（刷新即清空）：校验错误、`finishReason`（是否被 `max_tokens` 截断）、模型原始回复片段（≤ 600 字/条）、是本地兜底 / 纠正重试 / 兜底成功还是最终失败，以及 HTTP 状态与响应体片段。若日志显示「推理模型把输出额度都用在了思考上」，把设置里的推理档位调低（或换非推理模型）即可。
 - **控制台**：DevTools 过滤 `[ChalkStep]` 也能看到同一批日志（`getCoachLog()` 可读取环形缓冲）。原始片段能直接看出模型是吐了散文、拒绝回答、还是 JSON 缺字段，再决定换模型或重试。
 
 ## 目录结构
@@ -119,7 +121,7 @@ src/
     adapter.ts            原子指令 → Excalidraw 元素、变淡、摘要、红笔包围盒、擦除
     demo.ts               10 步「合并果子」离线课程 + 离线答疑
   lib/
-    storage.ts            localStorage 设置、预设、可用性校验
+    storage.ts            localStorage 设置、预设（含 DeepSeek V4.1 Flash）、推理档位、可用性校验
     capture.ts            画板导出为 JPEG 截图（视觉模型用）
   styles.css              界面与响应式样式
 scripts/run-vitest.mjs    Windows 盘符大小写安全的 Vitest 启动包装
@@ -127,10 +129,11 @@ scripts/run-vitest.mjs    Windows 盘符大小写安全的 Vitest 启动包装
 
 ## 验证情况
 
-- `npm test`：5 个测试文件、168 个用例全部通过（协议 64、Prompt 28、客户端 49、适配器 20、演示 7）。
+- `npm test`：5 个测试文件、173 个用例全部通过（协议 64、Prompt 28、客户端 54、适配器 20、演示 7）。
 - `npm run typecheck`：TypeScript 0 错误。
 - 浏览器实测通过：整堂课一次生成后本地下一步 / 上一步 / 目录跳转 0 额外请求；红笔自由绘制 / 清除 / `Esc` 放下；带红圈提问、连续追问、答疑期间再次圈画、回到主线保留红圈；提问解锁「重写后面」、改写保留前缀并替换后续、取消 / 失败可重试；离线演示；多视口布局；设置校验与持久化。
-- 真实 API 路径使用浏览器内 Mock 的 OpenAI 兼容端点验证：整堂课单次请求、宽松首轮修复（尾逗号 / 超长 `say` / 缺 `done`）不重试、截断 JSON 抢救并继续播放、空 `content` 回退 `reasoning_content`、两次不可用时 Toast「原因」打开诊断弹窗、401 错误 Toast + 重试、QA 附带 JPEG 截图与 `red_marks`；**未使用真实厂商 Key 发起请求**。
+- Mock 浏览器验证：整堂课单次请求、宽松首轮修复（尾逗号 / 超长 `say` / 缺 `done`）不重试、截断 JSON 抢救并继续播放、空 `content` 回退 `reasoning_content`、两次不可用时 Toast「原因」打开诊断弹窗、401 错误 Toast + 重试、QA 附带 JPEG 截图与 `red_marks`。
+- 真实 DeepSeek V4.1 Flash API（`deepseek-flash`）实测通过：推理档位选「低」时浏览器内约 44 秒生成 8 步整堂课，下一步本地切换 0 请求，带画板截图提问约 8 秒成功；自动档对 DeepSeek V4/Flash 实际发送 `reasoning_effort=low`、`max_tokens` 备课 20000 / QA 4000；`high` 与 `max` 档也在 20000 预算内返回了有效教案。仓库与提交中不包含任何 API Key。
 
 ## 当前边界
 
@@ -138,3 +141,4 @@ scripts/run-vitest.mjs    Windows 盘符大小写安全的 Vitest 启动包装
 - 离线演示仅覆盖「合并果子」且不开放改写；其他题目需要接入模型。
 - 手机竖屏为完整显示 `1000 × 600` 画板默认缩放到约 34%，字号偏小，建议双指放大或横屏使用。
 - 模型回复质量依赖所选模型能力；纯文本模型关闭截图后仍可获得红笔坐标与元素清单。如果「原因」里连续显示模型回复没有 JSON，建议换一个指令跟随更强的非推理模型。
+- 推理档位需要模型与服务支持 `reasoning_effort`（DeepSeek V4.1 支持 low / high / max）；选了不支持的档位时客户端会去掉参数重试一次。

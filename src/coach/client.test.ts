@@ -150,7 +150,7 @@ describe("requestCoachTurn success", () => {
     const body = JSON.parse(init.body as string) as Record<string, any>;
     expect(body.model).toBe("chalk-model");
     expect(body.temperature).toBe(0.6);
-    expect(body.max_tokens).toBe(700);
+    expect(body.max_tokens).toBe(4000);
     expect(body.stream).toBe(false);
     expect(body).not.toHaveProperty("response_format");
     expect(Object.keys(body).sort()).toEqual(["max_tokens", "messages", "model", "stream", "temperature"]);
@@ -640,6 +640,130 @@ describe("requestCoachTurn timeout and abort", () => {
 });
 
 /* ------------------------------------------------------------------ */
+/* Reasoning effort & token budget handling                             */
+/* ------------------------------------------------------------------ */
+
+describe("reasoning effort and token budget handling", () => {
+  const deepseek = (extra: Partial<ApiSettings> = {}): ApiSettings => ({
+    ...REMOTE,
+    model: "deepseek-flash",
+    reasoningEffort: "auto",
+    ...extra,
+  });
+
+  it("auto effort sends reasoning_effort low for DeepSeek V4/Flash and omits it elsewhere", async () => {
+    const dsFetch = createFetch(completion(JSON.stringify(goodPlan())));
+    await requestCoachPlan({ settings: deepseek(), context: makePlanCtx(), fetchImpl: dsFetch });
+    const dsBody = JSON.parse(dsFetch.mock.calls[0][1].body as string);
+    expect(dsBody.reasoning_effort).toBe("low");
+    expect(dsBody.max_tokens).toBe(20000);
+
+    for (const model of ["deepseek-v4-pro", "DeepSeek_Flash"]) {
+      const fetchImpl = createFetch(completion(JSON.stringify(goodPlan())));
+      await requestCoachPlan({ settings: deepseek({ model }), context: makePlanCtx(), fetchImpl });
+      expect(JSON.parse(fetchImpl.mock.calls[0][1].body as string).reasoning_effort).toBe("low");
+    }
+
+    const otherFetch = createFetch(completion(JSON.stringify(goodPlan())));
+    await requestCoachPlan({
+      settings: deepseek({ model: "gpt-4o-mini" }),
+      context: makePlanCtx(),
+      fetchImpl: otherFetch,
+    });
+    expect(JSON.parse(otherFetch.mock.calls[0][1].body as string)).not.toHaveProperty("reasoning_effort");
+  });
+
+  it("passes explicit effort levels through for turns, plans and revisions", async () => {
+    for (const effort of ["low", "medium", "high", "max"] as const) {
+      const turnFetch = createFetch(completion(JSON.stringify(GOOD_TURN)));
+      await requestCoachTurn({
+        settings: deepseek({ reasoningEffort: effort }),
+        context: makeCtx(),
+        fetchImpl: turnFetch,
+      });
+      expect(JSON.parse(turnFetch.mock.calls[0][1].body as string).reasoning_effort).toBe(effort);
+    }
+
+    const planFetch = createFetch(completion(JSON.stringify(goodPlan())));
+    await requestCoachPlan({
+      settings: deepseek({ reasoningEffort: "high" }),
+      context: makePlanCtx(),
+      fetchImpl: planFetch,
+    });
+    expect(JSON.parse(planFetch.mock.calls[0][1].body as string).reasoning_effort).toBe("high");
+
+    const revFetch = createFetch(
+      completion(JSON.stringify({ title: "改写", steps: [{ say: "改这里。", ops: [{ ...PLAN_TXT }], done: true }] })),
+    );
+    await requestCoachRevision({
+      settings: deepseek({ reasoningEffort: "max" }),
+      context: makeRevisionCtx(),
+      fetchImpl: revFetch,
+    });
+    expect(JSON.parse(revFetch.mock.calls[0][1].body as string).reasoning_effort).toBe("max");
+  });
+
+  it("drops reasoning_effort and retries once when the provider rejects it", async () => {
+    const fetchImpl = createFetch(
+      jsonResponse({ error: { message: "Unrecognized request argument: reasoning_effort" } }, 400),
+      completion(JSON.stringify(goodPlan())),
+    );
+    const result = await requestCoachPlan({
+      settings: deepseek({ reasoningEffort: "medium" }),
+      context: makePlanCtx(),
+      fetchImpl,
+    });
+    expect(result.steps).toHaveLength(4);
+    expect(fetchImpl.mock.calls).toHaveLength(2);
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body as string).reasoning_effort).toBe("medium");
+    expect(JSON.parse(fetchImpl.mock.calls[1][1].body as string)).not.toHaveProperty("reasoning_effort");
+  });
+
+  it("lowers max_tokens through safe tiers when the provider caps the budget", async () => {
+    const fetchImpl = createFetch(
+      jsonResponse(
+        { error: { message: "max_tokens is too large: 20000. This model supports at most 8192 completion tokens." } },
+        400,
+      ),
+      jsonResponse(
+        { error: { message: "max_tokens is too large: 16000. This model supports at most 8192 completion tokens." } },
+        400,
+      ),
+      completion(JSON.stringify(goodPlan())),
+    );
+    const result = await requestCoachPlan({ settings: deepseek(), context: makePlanCtx(), fetchImpl });
+    expect(result.steps).toHaveLength(4);
+    expect(fetchImpl.mock.calls).toHaveLength(3);
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body as string).max_tokens).toBe(20000);
+    expect(JSON.parse(fetchImpl.mock.calls[1][1].body as string).max_tokens).toBe(16000);
+    expect(JSON.parse(fetchImpl.mock.calls[2][1].body as string).max_tokens).toBe(8192);
+    expect(JSON.parse(fetchImpl.mock.calls[2][1].body as string).reasoning_effort).toBe("low");
+  });
+
+  it("raises a reasoning error without retrying when thinking consumes the whole budget", async () => {
+    const payload = {
+      choices: [
+        {
+          index: 0,
+          finish_reason: "length",
+          message: { role: "assistant", content: "", reasoning_content: "让我一步步想……" },
+        },
+      ],
+    };
+    const fetchImpl = createFetch(jsonResponse(payload));
+    const error = await catchError(
+      requestCoachPlan({ settings: deepseek(), context: makePlanCtx(), fetchImpl }),
+    );
+    expect(error).toBeInstanceOf(CoachApiError);
+    expect(error.kind).toBe("reasoning");
+    expect(error.status).toBe(200);
+    expect(error.detail).toContain("reasoning");
+    expect(fetchImpl.mock.calls).toHaveLength(1);
+    expect(describeCoachError(error)).toBe("推理档位太高把额度用光了，调低档位再试");
+  });
+});
+
+/* ------------------------------------------------------------------ */
 /* describeCoachError                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -651,6 +775,7 @@ describe("describeCoachError", () => {
     config: "模型配置不完整，先去「接入模型」填好",
     server: "模型服务暂时出错，稍后重试一次",
     protocol: "教练这回合没说合规，再重试一次看看",
+    reasoning: "推理档位太高把额度用光了，调低档位再试",
     aborted: "已取消本次请求",
     timeout: "教练想了太久，重试一次看看",
   };
@@ -732,7 +857,7 @@ function makeRevisionCtx(overrides: Partial<CoachRevisionRequestContext> = {}): 
 }
 
 describe("requestCoachPlan", () => {
-  it("sends a one-shot plan request with 4500 max_tokens and returns the parsed plan", async () => {
+  it("sends a one-shot plan request with 20000 max_tokens and returns the parsed plan", async () => {
     const fetchImpl = createFetch(completion(JSON.stringify(goodPlan())));
     const result = await requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl });
 
@@ -747,7 +872,7 @@ describe("requestCoachPlan", () => {
     const body = JSON.parse(init.body as string) as Record<string, any>;
     expect(body.model).toBe("chalk-model");
     expect(body.temperature).toBe(0.6);
-    expect(body.max_tokens).toBe(4500);
+    expect(body.max_tokens).toBe(20000);
     expect(body.stream).toBe(false);
     expect(Object.keys(body).sort()).toEqual(["max_tokens", "messages", "model", "stream", "temperature"]);
     expect(body.messages).toHaveLength(2);
@@ -775,7 +900,7 @@ describe("requestCoachPlan", () => {
     expect(result.steps).toHaveLength(5);
     expect(fetchImpl.mock.calls).toHaveLength(2);
     const retryBody = JSON.parse(fetchImpl.mock.calls[1][1].body as string);
-    expect(retryBody.max_tokens).toBe(4500);
+    expect(retryBody.max_tokens).toBe(20000);
     expect(retryBody.messages).toHaveLength(4);
     expect(retryBody.messages[2]).toEqual({ role: "assistant", content: bad });
     expect(retryBody.messages[3].role).toBe("user");
@@ -911,7 +1036,7 @@ describe("requestCoachRevision", () => {
     ],
   };
 
-  it("sends the revision context with 4500 max_tokens and accepts a 1-step replacement", async () => {
+  it("sends the revision context with 20000 max_tokens and accepts a 1-step replacement", async () => {
     const fetchImpl = createFetch(completion(JSON.stringify(replacement)));
     const result = await requestCoachRevision({ settings: REMOTE, context: makeRevisionCtx(), fetchImpl });
 
@@ -921,7 +1046,7 @@ describe("requestCoachRevision", () => {
 
     expect(fetchImpl.mock.calls).toHaveLength(1);
     const body = JSON.parse(fetchImpl.mock.calls[0][1].body as string) as Record<string, any>;
-    expect(body.max_tokens).toBe(4500);
+    expect(body.max_tokens).toBe(20000);
     expect(body.messages[0].content).toContain("【改写后续模式】");
     const user = body.messages[1].content as string;
     const payloadLine = user.split("\n").find((line: string) => line.startsWith("{") && line.endsWith("}")) ?? "{}";
@@ -958,7 +1083,7 @@ describe("requestCoachRevision", () => {
     expect(result.steps[0].done).toBe(true);
     expect(fetchImpl.mock.calls).toHaveLength(2);
     const retryBody = JSON.parse(fetchImpl.mock.calls[1][1].body as string);
-    expect(retryBody.max_tokens).toBe(4500);
+    expect(retryBody.max_tokens).toBe(20000);
     expect(retryBody.messages[3].content).toContain("缺少 steps 字段");
     expect(retryBody.messages[3].content).toContain("1~10 步");
     expect(retryBody.messages[3].content).toContain("不要擦 board");

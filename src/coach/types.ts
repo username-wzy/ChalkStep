@@ -198,12 +198,17 @@ export interface CoachRequestContext {
 /** Settings & API client.                                              */
 /** ------------------------------------------------------------------ */
 
+/** Reasoning effort levels sent as `reasoning_effort` (auto = model default). */
+export type ReasoningEffort = "auto" | "low" | "medium" | "high" | "max";
+
 export interface ApiSettings {
   baseUrl: string;
   apiKey: string;
   model: string;
   /** Attach a PNG snapshot of the board on QA turns (needs a vision model). */
   includeScreenshot: boolean;
+  /** Reasoning effort: "auto" lets the client pick a sensible default. */
+  reasoningEffort?: ReasoningEffort;
 }
 
 export type CoachErrorKind =
@@ -213,6 +218,7 @@ export type CoachErrorKind =
   | "network"
   | "server"
   | "protocol"
+  | "reasoning"
   | "aborted"
   | "timeout";
 

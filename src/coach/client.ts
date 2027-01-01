@@ -4,9 +4,15 @@
  * handling and lightweight browser-session diagnostics.
  *
  * Exports three structured requests:
- * - `requestCoachTurn`     single QA turn (max_tokens 700, 60s timeout)
- * - `requestCoachPlan`     whole lesson in one shot (max_tokens 4500, 120s)
- * - `requestCoachRevision` rewrite from the current step (max_tokens 4500, 120s)
+ * - `requestCoachTurn`     single QA turn (max_tokens 4000, 90s timeout)
+ * - `requestCoachPlan`     whole lesson in one shot (max_tokens 20000, 300s)
+ * - `requestCoachRevision` rewrite from the current step (max_tokens 20000, 300s)
+ *
+ * Reasoning models (e.g. DeepSeek V4.1 Flash) spend completion tokens on
+ * `reasoning_content` before writing the answer. The budget above covers that;
+ * `settings.reasoningEffort` tunes it (`auto` picks "low" for DeepSeek
+ * flash/v4 models), and a 400 that rejects reasoning_effort or max_tokens is
+ * retried once with the parameter dropped / a lower budget tier.
  */
 import type {
   ApiSettings,
@@ -17,6 +23,7 @@ import type {
   CoachRequestContext,
   CoachRevisionRequestContext,
   CoachTurn,
+  ReasoningEffort,
 } from "./types";
 import {
   MAX_PLAN_STEPS,
@@ -33,10 +40,12 @@ import {
 } from "./protocol";
 import { buildCoachMessages, buildPlanMessages, buildRevisionMessages } from "./prompt";
 
-const DEFAULT_TURN_TIMEOUT_MS = 60_000;
-const DEFAULT_PLAN_TIMEOUT_MS = 120_000;
-const TURN_MAX_TOKENS = 700;
-const PLAN_MAX_TOKENS = 4500;
+const DEFAULT_TURN_TIMEOUT_MS = 90_000;
+const DEFAULT_PLAN_TIMEOUT_MS = 300_000;
+const TURN_MAX_TOKENS = 4000;
+const PLAN_MAX_TOKENS = 20_000;
+/** Fallbacks for providers that cap max_tokens below the requested budget. */
+const TOKEN_BUDGET_TIERS = [16_000, 8_192, 4_096, 2_048];
 const MAX_DETAIL_LENGTH = 300;
 const MAX_RETRY_RAW_LENGTH = 2000;
 const MAX_LOG_ENTRIES = 40;
@@ -166,20 +175,26 @@ function snippetOf(text: string, max: number): string {
   return truncateChars(text.trim(), max);
 }
 
-/** Pulls the assistant text out of an OpenAI-compatible response payload. */
-function extractContent(payload: unknown): string | null {
-  if (typeof payload !== "object" || payload === null) return null;
+interface PayloadMessage {
+  content?: unknown;
+  reasoning_content?: unknown;
+  reasoning?: unknown;
+}
+
+function readPayloadMessage(payload: unknown): { message: PayloadMessage | null; finishReason?: string } {
+  if (typeof payload !== "object" || payload === null) return { message: null };
   const choices = (payload as { choices?: unknown }).choices;
-  if (!Array.isArray(choices) || choices.length === 0) return null;
-  const first = choices[0] as {
-    message?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown };
-  } | null | undefined;
-  const message = first?.message;
-  const content = message?.content;
-  let text: string | null = null;
-  if (typeof content === "string") {
-    text = content;
-  } else if (Array.isArray(content)) {
+  if (!Array.isArray(choices) || choices.length === 0) return { message: null };
+  const first = choices[0] as { message?: PayloadMessage; finish_reason?: unknown } | null | undefined;
+  return {
+    message: first?.message ?? null,
+    ...(typeof first?.finish_reason === "string" ? { finishReason: first.finish_reason } : {}),
+  };
+}
+
+function extractTextContent(content: unknown): string | null {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
     const pieces: string[] = [];
     for (const part of content) {
       if (typeof part === "string") {
@@ -189,22 +204,31 @@ function extractContent(payload: unknown): string | null {
         if (typeof piece.text === "string" && piece.type !== "image_url") pieces.push(piece.text);
       }
     }
-    text = pieces.join("");
+    return pieces.join("");
   }
-  if (text !== null && text.trim()) return text;
-  // Some reasoning models / relays leave `content` empty and put the only
-  // text in `reasoning_content`. Only fall back when content gave us nothing.
-  const reasoning = message?.reasoning_content ?? message?.reasoning;
-  if (typeof reasoning === "string" && reasoning.trim()) return reasoning;
-  return text;
+  return null;
 }
 
-function extractFinishReason(payload: unknown): string | undefined {
-  if (typeof payload !== "object" || payload === null) return undefined;
-  const choices = (payload as { choices?: unknown }).choices;
-  if (!Array.isArray(choices) || choices.length === 0) return undefined;
-  const first = choices[0] as { finish_reason?: unknown } | null | undefined;
-  return typeof first?.finish_reason === "string" ? first.finish_reason : undefined;
+function extractReasoningContent(message: PayloadMessage | null): string | null {
+  const reasoning = message?.reasoning_content ?? message?.reasoning;
+  return typeof reasoning === "string" && reasoning.trim() ? reasoning : null;
+}
+
+/** "auto" picks a sensible default per model; explicit levels pass through. */
+function resolveReasoningEffort(model: string, requested?: ReasoningEffort): ReasoningEffort | null {
+  if (requested && requested !== "auto") return requested;
+  // DeepSeek V4 / Flash default to "high" reasoning, which can spend >10k
+  // tokens thinking before writing a lesson; "auto" uses "low" for them.
+  if (/deepseek[-_ ]?(flash|v4)/i.test(model)) return "low";
+  return null;
+}
+
+function buildTokenBudgets(start: number): number[] {
+  const budgets = [start];
+  for (const tier of TOKEN_BUDGET_TIERS) {
+    if (tier < start && !budgets.includes(tier)) budgets.push(tier);
+  }
+  return budgets;
 }
 
 function buildHttpError(status: number, rawBody: string): CoachApiError {
@@ -358,69 +382,161 @@ async function runStructured<T>(request: StructuredRequest<T>): Promise<T> {
     );
   };
 
+  let workingMaxTokens = maxTokens;
+  let reasoningDropped = false;
+
   const callCompletion = async (
     messages: ChatMessage[],
   ): Promise<{ raw: string; status: number; finishReason?: string }> => {
-    const body = {
-      model: config.model,
-      messages,
-      temperature: 0.6,
-      max_tokens: maxTokens,
-      stream: false,
-    };
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
 
-    let response: Response;
-    try {
-      response = await doFetch(config.endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-    } catch (error) {
-      throw translateFetchError(error);
-    }
+    const budgets = buildTokenBudgets(workingMaxTokens);
+    let budgetIndex = 0;
+    let effort: ReasoningEffort | null = reasoningDropped
+      ? null
+      : resolveReasoningEffort(config.model, settings.reasoningEffort);
 
-    if (!response.ok) {
-      let rawBody = "";
+    for (;;) {
+      const budget = budgets[budgetIndex];
+      const body: Record<string, unknown> = {
+        model: config.model,
+        messages,
+        temperature: 0.6,
+        max_tokens: budget,
+        stream: false,
+        ...(effort ? { reasoning_effort: effort } : {}),
+      };
+
+      let response: Response;
       try {
-        rawBody = await response.text();
-      } catch {
-        rawBody = "";
+        response = await doFetch(config.endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+      } catch (error) {
+        throw translateFetchError(error);
       }
-      logCoach("error", "模型服务返回 HTTP 错误", {
-        kind,
-        status: response.status,
-        body: snippetOf(rawBody, MAX_LOG_RAW_LENGTH),
-      });
-      throw buildHttpError(response.status, rawBody);
-    }
 
-    let payload: unknown;
-    try {
-      payload = await response.json();
-    } catch {
-      logCoach("error", "模型服务返回的不是 JSON", { kind, status: response.status });
-      throw new CoachApiError("protocol", "模型服务返回的不是合法 JSON", { status: response.status });
-    }
-    const content = extractContent(payload);
-    if (content === null || !content.trim()) {
+      if (!response.ok) {
+        let rawBody = "";
+        try {
+          rawBody = await response.text();
+        } catch {
+          rawBody = "";
+        }
+        // Some OpenAI-compatible providers reject reasoning_effort with 400:
+        // drop the parameter and try once more without it.
+        if (
+          (response.status === 400 || response.status === 422) &&
+          effort !== null &&
+          !reasoningDropped &&
+          /reasoning/i.test(rawBody)
+        ) {
+          reasoningDropped = true;
+          logCoach("warn", "模型服务不接受 reasoning_effort，已去掉该参数重试", {
+            kind,
+            model: config.model,
+            reasoningEffort: effort,
+            status: response.status,
+            body: snippetOf(rawBody, MAX_LOG_RAW_LENGTH),
+          });
+          effort = null;
+          continue;
+        }
+        // Some models cap completion tokens below the requested budget (e.g.
+        // 8192). Step down through safe tiers instead of failing the lesson.
+        const budgetRejected =
+          /max_tokens|max_completion_tokens|max_output_tokens|maximum[^.]{0,40}tokens|tokens[^.]{0,40}(too large|exceed)/i.test(
+            rawBody,
+          );
+        if (
+          (response.status === 400 || response.status === 422) &&
+          budgetRejected &&
+          budgetIndex < budgets.length - 1
+        ) {
+          const nextBudget = budgets[budgetIndex + 1];
+          logCoach("warn", "模型服务不接受当前 max_tokens，已降低额度重试", {
+            kind,
+            model: config.model,
+            from: budget,
+            to: nextBudget,
+            status: response.status,
+            body: snippetOf(rawBody, MAX_LOG_RAW_LENGTH),
+          });
+          budgetIndex += 1;
+          workingMaxTokens = nextBudget;
+          continue;
+        }
+        logCoach("error", "模型服务返回 HTTP 错误", {
+          kind,
+          status: response.status,
+          maxTokens: budget,
+          reasoningEffort: effort,
+          body: snippetOf(rawBody, MAX_LOG_RAW_LENGTH),
+        });
+        throw buildHttpError(response.status, rawBody);
+      }
+
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        logCoach("error", "模型服务返回的不是 JSON", { kind, status: response.status });
+        throw new CoachApiError("protocol", "模型服务返回的不是合法 JSON", { status: response.status });
+      }
+
+      const { message, finishReason } = readPayloadMessage(payload);
+      const primary = extractTextContent(message?.content ?? null);
+      const reasoningText = extractReasoningContent(message);
+
+      if (primary !== null && primary.trim()) {
+        if (finishReason === "length") {
+          logCoach("warn", "模型输出被 max_tokens 截断", { kind, maxTokens: budget, finishReason });
+        }
+        workingMaxTokens = budget;
+        return { raw: primary, status: response.status, ...(finishReason ? { finishReason } : {}) };
+      }
+
+      if (finishReason === "length" && reasoningText) {
+        // The model spent the whole budget thinking and never wrote an answer.
+        logCoach("error", "推理模型把输出额度都用在了思考上，没有生成最终回答", {
+          kind,
+          model: config.model,
+          maxTokens: budget,
+          reasoningEffort: effort,
+          finishReason,
+          reasoningSnippet: snippetOf(reasoningText, MAX_LOG_RAW_LENGTH),
+        });
+        throw new CoachApiError("reasoning", "推理模型把输出额度都用在了思考上，没有给出最终回答", {
+          status: response.status,
+          detail: `finish_reason=length, max_tokens=${budget}, reasoning_content=${Array.from(reasoningText).length} 字, content 为空；调低推理档位或换模型`,
+        });
+      }
+
+      if (reasoningText) {
+        // Some relays leave content empty and put the answer in reasoning_content.
+        logCoach("warn", "content 为空，已回退读取 reasoning_content", {
+          kind,
+          status: response.status,
+          finishReason,
+        });
+        workingMaxTokens = budget;
+        return { raw: reasoningText, status: response.status, ...(finishReason ? { finishReason } : {}) };
+      }
+
       logCoach("error", "模型服务没有返回 choices[0].message.content", {
         kind,
         status: response.status,
+        finishReason,
         body: snippetOf(JSON.stringify(payload), MAX_LOG_RAW_LENGTH),
       });
       throw new CoachApiError("protocol", "模型服务没有返回 choices[0].message.content", {
         status: response.status,
       });
     }
-    const finishReason = extractFinishReason(payload);
-    if (finishReason === "length") {
-      logCoach("warn", "模型输出被 max_tokens 截断", { kind, maxTokens, finishReason });
-    }
-    return { raw: content, status: response.status, ...(finishReason ? { finishReason } : {}) };
   };
 
   const execute = async (): Promise<T> => {
@@ -517,7 +633,7 @@ export interface RequestCoachTurnArgs {
   imageDataUrl?: string | null;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
-  /** Timeout override (ms). Defaults to 60 000. */
+  /** Timeout override (ms). Defaults to 90 000. */
   timeoutMs?: number;
 }
 
@@ -560,7 +676,7 @@ export interface RequestCoachPlanArgs {
   context: CoachPlanRequestContext;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
-  /** Timeout override (ms). Defaults to 120 000. */
+  /** Timeout override (ms). Defaults to 300 000. */
   timeoutMs?: number;
 }
 
@@ -600,7 +716,7 @@ export interface RequestCoachRevisionArgs {
   context: CoachRevisionRequestContext;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
-  /** Timeout override (ms). Defaults to 120 000. */
+  /** Timeout override (ms). Defaults to 300 000. */
   timeoutMs?: number;
 }
 
@@ -646,6 +762,7 @@ const ERROR_MESSAGES: Record<CoachErrorKind, string> = {
   config: "模型配置不完整，先去「接入模型」填好",
   server: "模型服务暂时出错，稍后重试一次",
   protocol: "教练这回合没说合规，再重试一次看看",
+  reasoning: "推理档位太高把额度用光了，调低档位再试",
   aborted: "已取消本次请求",
   timeout: "教练想了太久，重试一次看看",
 };

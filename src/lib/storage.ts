@@ -1,4 +1,4 @@
-import type { ApiSettings } from "../coach/types";
+import type { ApiSettings, ReasoningEffort } from "../coach/types";
 
 const STORAGE_KEY = "chalkstep.settings.v1";
 
@@ -24,9 +24,9 @@ export const API_PRESETS: ApiPreset[] = [
     id: "deepseek",
     label: "DeepSeek",
     baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-chat",
-    includeScreenshot: false,
-    note: "deepseek-chat 是纯文本模型，避免发送图片。",
+    model: "deepseek-flash",
+    includeScreenshot: true,
+    note: "DeepSeek V4.1 Flash 支持看图与推理档位（low / high / max）；自动档对它用 low，更快。",
   },
   {
     id: "qwen",
@@ -43,7 +43,14 @@ export const DEFAULT_SETTINGS: ApiSettings = {
   apiKey: "",
   model: API_PRESETS[0].model,
   includeScreenshot: true,
+  reasoningEffort: "auto",
 };
+
+const REASONING_EFFORTS: readonly ReasoningEffort[] = ["auto", "low", "medium", "high", "max"];
+
+function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === "string" && (REASONING_EFFORTS as readonly string[]).includes(value);
+}
 
 function isLocalHostname(hostname: string): boolean {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
@@ -87,6 +94,7 @@ export function loadSettings(): ApiSettings {
       model: typeof parsed.model === "string" ? parsed.model : DEFAULT_SETTINGS.model,
       includeScreenshot:
         typeof parsed.includeScreenshot === "boolean" ? parsed.includeScreenshot : DEFAULT_SETTINGS.includeScreenshot,
+      reasoningEffort: isReasoningEffort(parsed.reasoningEffort) ? parsed.reasoningEffort : "auto",
     };
   } catch {
     return { ...DEFAULT_SETTINGS };
