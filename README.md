@@ -9,7 +9,7 @@
 ```bash
 npm install
 npm run dev      # http://127.0.0.1:5173
-npm test         # 181 个单元测试
+npm test         # 244 个单元测试
 npm run build    # 类型检查 + 生产构建
 ```
 
@@ -113,19 +113,45 @@ npm run build    # 类型检查 + 生产构建
 
 ```
 src/
-  App.tsx                 状态机（IDLE / STEPPING / QA_BRANCH）、整堂课生成与本地回放、改写、字幕条、输入控制条
-  components/
+  App.tsx                 薄壳：只负责把 controller 接到展示组件上（约 200 行）
+  app/                    状态与业务逻辑（不依赖 React / DOM，可在 Node 里直接测）
+    types.ts              Phase / Frame / QaInfo / LessonState、端口（BoardBridge、InputPort、LessonApi…）与控制器契约
+    session.ts            会话内核：状态容器（getState / setState / subscribe）、toast 队列、请求令牌与取消、画板桥接辅助
+    controller.ts         组装入口：把下列 action 组拼成 LessonController
+    actions/
+      start.ts            备课（一次性生成整堂课）与离线演示加载
+      qa.ts               当前步提问、连续追问、退出答疑分支（红笔圈画合并 / 暂存批注清理）
+      navigation.ts       上一步 / 下一步 / 目录跳转 / 主按钮推进 / 清红笔（含红笔跨帧携带）
+      rewrite.ts          从当前步改写后续（前缀帧与红笔保留）
+      ui.ts               输入、设置弹窗与保存、确认弹窗、重置、红笔开关、取消请求、Toast 重试
+    frames.ts             CoachStep[] → Frame[] 的离屏渲染，标题推导
+    scene.ts              纯场景操作：帧补丁、红笔携带、QA 基础场景合并、退出答疑恢复、步骤摘要
+    contexts.ts           发给模型的上下文构造（Qa / Plan / Revision 请求体）
+    copy.ts               文案表（加载提示、占位符、确认弹窗）
+    viewModel.ts          selectViewModel(state)：字幕 / 徽标 / 主按钮 / 目录 / 输入框 / 弹窗开关等全部派生视图
+    react.ts              React 绑定层：useLessonController（注入真实实现）与 useLessonState（useSyncExternalStore）
+  components/             只做展示，不持有业务状态
     BoardCanvas.tsx       Excalidraw 封装：updateScene、红笔捕获、缩放/适配、隐藏原生工具栏
+    TopBar.tsx            顶栏（品牌、课题名 + 进度胶囊、上一步 / 新题 / 接入模型）
+    EmptyState.tsx        空画板首屏（标语 + 手绘示意图 + 看演示）
+    StartingOverlay.tsx   备课中的粉笔点等待层
+    BoardTools.tsx        红笔提示条、红笔开关、清红笔
+    BoardBadge.tsx        右上角阶段 / 回看 / 已讲完徽标
+    ZoomRail.tsx          右下角缩放与适应画板
+    Toast.tsx             错误 / 提示气泡（重试、原因、关闭）
+    SubtitleBar.tsx       电影字幕条
+    Composer.tsx          输入框与操作按钮（提问 / 重写后面 / 看演示 / 主按钮）
+    Dock.tsx              字幕条 + 输入区
     PlanOutline.tsx       顶部进度胶囊 + 可跳转目录（阶段、字幕、提问红点、移动端底部抽屉）
-    SettingsModal.tsx     模型配置弹窗（预设、校验、Key 显隐、截图开关）
+    SettingsModal.tsx     模型配置弹窗（预设、校验、Key 显隐、截图开关、推理档位）
     ConfirmDialog.tsx     清空黑板确认弹窗
     DiagnosticsModal.tsx  请求诊断弹窗（最近 40 条日志、原始回复片段）
-  coach/
+  coach/                  纯逻辑包（协议 / 提示词 / 请求 / 画板适配 / 演示）
     types.ts              共享类型、画板尺寸与协议常量
     protocol.ts           严格校验 + 宽容 JSON 修复 + 截断抢救 + 改用例兜底
     prompt.ts             System Prompt 与用户上下文构造（备课 / 改写 / 答疑、多模态消息）
     client.ts             OpenAI 兼容请求、超时/取消、自动纠错、诊断日志、错误映射
-    adapter.ts            原子指令 → Excalidraw 元素、变淡、摘要、红笔包围盒、擦除
+    adapter.ts            原子指令 → Excalidraw 元素、变淡、防重叠排版、摘要、红笔包围盒、擦除
     demo.ts               10 步「合并果子」离线课程 + 离线答疑
   lib/
     storage.ts            localStorage 设置、预设（含 DeepSeek V4.1 Flash）、推理档位、可用性校验
@@ -134,12 +160,21 @@ src/
 scripts/run-vitest.mjs    Windows 盘符大小写安全的 Vitest 启动包装
 ```
 
+### 分层约定
+
+- **状态 + 业务逻辑（`src/app/`）**：`createLessonController(deps)` 是纯 TypeScript 状态机，不 import React，也不直接碰 `window` / Excalidraw。画板、输入框焦点、模型客户端、设置存储、演示课程、截图导出都通过 `LessonDeps` 端口注入，所以可以在 Node 里用假实现完整测试（`controller.test.ts` 覆盖备课、演示、问答、追问、跳转、改写、重置与各种失败重试）。
+- **React 绑定（`app/react.ts`）**：只有这里把真实端口接上（`requestCoachPlan` / `captureBoardSnapshot` / `loadSettings` 等），并用 `useSyncExternalStore` 把状态推给组件。
+- **视图模型（`app/viewModel.ts`）**：所有「该显示什么字、按钮该不该灰、目录长什么样」都由纯函数 `selectViewModel` 算出，组件与测试读同一份结果，不会出现 UI 与规则各写一遍。
+- **展示组件（`src/components/`）**：只接收 props 并渲染，事件回调直接调 `actions.*`，不保存业务状态。`App.tsx` 只做接线与两个副作用（页面标题、`Esc` 放下红笔）。
+- **改动定位**：改讲解规则去 `coach/prompt.ts`，改协议上限去 `coach/types.ts`，改某个交互去 `app/actions/*.ts`，改显示样式去对应组件与 `styles.css`。
+
 ## 验证情况
 
-- `npm test`：5 个测试文件、181 个用例全部通过（协议 64、Prompt 28、客户端 54、适配器 28、演示 7）。
+- `npm test`：9 个测试文件、244 个用例全部通过（协议 64、Prompt 28、客户端 54、适配器 28、演示 7、控制器 36、场景 11、上下文 5、视图模型 11）。
 - `npm run typecheck`：TypeScript 0 错误。
 - 浏览器实测通过：整堂课一次生成后本地下一步 / 上一步 / 目录跳转 0 额外请求；红笔自由绘制 / 清除 / `Esc` 放下；带红圈提问、连续追问、答疑期间再次圈画、回到主线保留红圈；提问解锁「重写后面」、改写保留前缀并替换后续、取消 / 失败可重试；离线演示；多视口布局；设置校验与持久化。
 - Mock 浏览器验证：整堂课单次请求、宽松首轮修复（尾逗号 / 超长 `say` / 缺 `done`）不重试、截断 JSON 抢救并继续播放、空 `content` 回退 `reasoning_content`、两次不可用时 Toast「原因」打开诊断弹窗、401 错误 Toast + 重试、QA 附带 JPEG 截图与 `red_marks`。
+- 模块化重构后复测：`controller.test.ts` 用假端口离线跑通全部会话流程；真实浏览器冒烟（演示 10 步加载、本地上一步 / 下一步、目录跳转、答疑分叉与回主线、红笔圈画与清红笔、设置弹窗开关、新题确认与重置）；真实 DeepSeek API 复测 61 秒生成 8 步整堂课、目录 8 步、带截图提问 1 轮成功、答疑中显示「重写后面」，页面无报错。
 - 真实 DeepSeek V4.1 Flash API（`deepseek-flash`）实测通过：推理档位选「低」时浏览器内约 42～60 秒生成 7～8 步整堂课，下一步本地切换 0 请求；带画板截图提问约 8 秒成功；自动档对 DeepSeek V4/Flash 实际发送 `reasoning_effort=low`、`max_tokens` 备课 20000 / QA 4000；`high` 与 `max` 档也在 20000 预算内返回了有效教案。对 ABC490E 的整堂课复测：6 根柱子分两步画齐、四把「刷子」逐层叠在柱阵上方对齐各列、右侧写「至少 3 次」的收尾证明，板书无重叠、字幕可独立读懂。仓库与提交中不包含任何 API Key。
 
 ## 当前边界
