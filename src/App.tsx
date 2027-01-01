@@ -19,16 +19,27 @@ import {
 import { BoardCanvas, type BoardHandle } from "./components/BoardCanvas";
 import { SettingsModal } from "./components/SettingsModal";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { DiagnosticsModal } from "./components/DiagnosticsModal";
+import { PlanOutline, type OutlineStep } from "./components/PlanOutline";
 import {
   BOARD_HEIGHT,
   BOARD_WIDTH,
   type ApiSettings,
   type CoachRequestContext,
+  type CoachRevisionRequestContext,
+  type CoachStep,
   type CoachTurn,
+  type PlanStepSummary,
   type QaExchange,
   type SceneElement,
 } from "./coach/types";
-import { requestCoachTurn, describeCoachError } from "./coach/client";
+import {
+  requestCoachPlan,
+  requestCoachRevision,
+  requestCoachTurn,
+  describeCoachError,
+  getCoachLog,
+} from "./coach/client";
 import {
   applyCoachOps,
   clearUserRedMarks,
@@ -43,7 +54,7 @@ import { canUseApi, loadSettings, saveSettings } from "./lib/storage";
 import { captureBoardSnapshot } from "./lib/capture";
 
 type Phase = "IDLE" | "STEPPING" | "QA_BRANCH";
-type LoadingKind = "start" | "next" | "qa" | "followup";
+type LoadingKind = "start" | "qa" | "followup" | "rewrite";
 type ActiveMode = "demo" | "api" | null;
 
 interface Frame {
@@ -53,6 +64,8 @@ interface Frame {
   stage?: string;
   done: boolean;
   step: number;
+  /** Q&A asked on this step; non-empty unlocks "rewrite from here". */
+  qaHistory: QaExchange[];
 }
 
 interface QaInfo {
@@ -73,17 +86,17 @@ interface ToastState {
 }
 
 const LOADING_COPY: Record<LoadingKind, string> = {
-  start: "教练在审题，准备落第一笔…",
-  next: "教练正在落下一笔…",
+  start: "教练在备整堂课，把每一步都想好再开讲…",
   qa: "教练在看你圈的地方…",
   followup: "教练在想怎么答得更直白…",
+  rewrite: "教练在重写这一步往后的板书…",
 };
 
 const PRIMARY_LOADING_COPY: Record<LoadingKind, string> = {
-  start: "正在看题…",
-  next: "正在落笔…",
+  start: "正在备整堂课…",
   qa: "正在看红圈…",
   followup: "正在想…",
+  rewrite: "正在重写…",
 };
 
 const IDLE_SUBTITLE = "黑板空着。把题丢进来，我们一笔一笔拆。";
@@ -109,6 +122,34 @@ function isAbortedError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const candidate = error as { kind?: string; name?: string };
   return candidate.kind === "aborted" || candidate.name === "AbortError";
+}
+
+/**
+ * Renders a list of plan steps onto the board, starting from `baseElements`
+ * (the confirmed prefix board). Each returned frame is a complete snapshot:
+ * previous elements dim to 35 and the step's own ops sit at 100.
+ */
+function buildFramesFromSteps(
+  steps: readonly CoachStep[],
+  baseElements: readonly SceneElement[],
+  startStep: number,
+): Frame[] {
+  let elements = cloneElements(baseElements);
+  const frames: Frame[] = [];
+  steps.forEach((step, index) => {
+    const result = applyCoachOps(elements, step, { mode: "main", step: startStep + index });
+    elements = result.elements;
+    frames.push({
+      id: makeId(),
+      elements,
+      say: step.say,
+      stage: step.stage,
+      done: Boolean(step.done),
+      step: startStep + index,
+      qaHistory: [],
+    });
+  });
+  return frames;
 }
 
 function deriveTitle(problem: string): string {
@@ -152,6 +193,7 @@ export default function App() {
   const [settings, setSettings] = useState<ApiSettings>(() => loadSettings());
   const settingsRef = useRef(settings);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
   const retryActionRef = useRef<(() => void) | null>(null);
@@ -260,12 +302,12 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (settingsOpen || resetOpen) return;
+      if (settingsOpen || resetOpen || diagnosticsOpen) return;
       if (penActiveRef.current) setPenSync(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [resetOpen, setPenSync, settingsOpen]);
+  }, [diagnosticsOpen, resetOpen, setPenSync, settingsOpen]);
 
   // ---------------------------------------------------------------- actions
 
@@ -301,39 +343,25 @@ export default function App() {
     applyScene([]);
     fitViewSoon();
 
-    const context: CoachRequestContext = {
-      phase: "main",
-      problem: text,
-      step: 0,
-      board: { width: BOARD_WIDTH, height: BOARD_HEIGHT, elements: [] },
-      recentSays: [],
-    };
-
     try {
-      const turn = await requestCoachTurn({
+      // One request for the whole lesson; playback afterwards is local.
+      const plan = await requestCoachPlan({
         settings: currentSettings,
-        context,
+        context: { problem: text },
         signal: controller.signal,
       });
       if (token !== runTokenRef.current) return;
-
-      const result = applyCoachOps([], turn, { mode: "main", step: 1 });
-      const frame: Frame = {
-        id: makeId(),
-        elements: result.elements,
-        say: turn.say,
-        stage: turn.stage,
-        done: Boolean(turn.done),
-        step: 1,
-      };
-      setFramesSync([frame]);
+      const built = buildFramesFromSteps(plan.steps, [], 1);
+      if (built.length === 0) throw new Error("整堂课没有生成任何步骤");
+      setFramesSync(built);
       setCursorSync(0);
       setPhaseSync("STEPPING");
       setActiveModeSync("api");
+      setProblemSync(text);
+      setLessonTitleSync(plan.title || deriveTitle(text));
       setLoadingSync(null);
-      if (turn.title) setLessonTitleSync(turn.title);
       setInput("");
-      applyScene(result.elements);
+      applyScene(built[0].elements);
       inputRef.current?.blur();
     } catch (error) {
       if (token !== runTokenRef.current) return;
@@ -355,24 +383,16 @@ export default function App() {
     applyScene([]);
     fitViewSoon();
 
-    await sleep(260);
+    await sleep(220);
     if (token !== runTokenRef.current) return;
 
-    const firstTurn = DEMO_LESSON.turns[0];
-    if (!firstTurn) {
+    // Preload all 10 steps up front; the demo then plays back locally.
+    const built = buildFramesFromSteps(DEMO_LESSON.turns, [], 1);
+    if (built.length === 0) {
       setLoadingSync(null);
       return;
     }
-    const result = applyCoachOps([], firstTurn, { mode: "main", step: 1 });
-    const frame: Frame = {
-      id: makeId(),
-      elements: result.elements,
-      say: firstTurn.say,
-      stage: firstTurn.stage,
-      done: Boolean(firstTurn.done),
-      step: 1,
-    };
-    setFramesSync([frame]);
+    setFramesSync(built);
     setCursorSync(0);
     setActiveModeSync("demo");
     setProblemSync(DEMO_LESSON.problem);
@@ -380,92 +400,8 @@ export default function App() {
     setPhaseSync("STEPPING");
     setLoadingSync(null);
     setInput("");
-    applyScene(result.elements);
+    applyScene(built[0].elements);
     inputRef.current?.blur();
-  }
-
-  async function requestNext() {
-    const cur = cursorRef.current;
-    const frame = framesRef.current[cur];
-    if (!frame) return;
-    const mode = activeModeRef.current ?? "api";
-
-    const sceneNow = removeQaElements(boardRef.current?.getElements() ?? cloneElements(frame.elements));
-    // Keep the user's red circles in this frame's snapshot so going back
-    // later still shows what they marked.
-    setFramesSync(
-      framesRef.current.map((item, index) =>
-        index === cur ? { ...item, elements: cloneElements(sceneNow) } : item,
-      ),
-    );
-    const baseElements = cloneElements(sceneNow);
-
-    const { token, controller } = beginRun();
-    clearToast();
-    setPenSync(false);
-    setLoadingSync("next");
-    const nextStepNo = cur + 2;
-
-    try {
-      let turn: CoachTurn;
-      if (mode === "demo") {
-        const nextIndex = cur + 1;
-        await sleep(280);
-        if (token !== runTokenRef.current) return;
-        if (nextIndex >= DEMO_LESSON.turns.length) {
-          setFramesSync(
-            framesRef.current.map((item, index) =>
-              index === cur ? { ...item, done: true } : item,
-            ),
-          );
-          setLoadingSync(null);
-          showInfo("演示到这里就讲完啦，可以换一题或继续提问。");
-          return;
-        }
-        turn = DEMO_LESSON.turns[nextIndex];
-      } else {
-        const context: CoachRequestContext = {
-          phase: "main",
-          problem: problemRef.current,
-          step: cur + 1,
-          board: {
-            width: BOARD_WIDTH,
-            height: BOARD_HEIGHT,
-            elements: summarizeBoard(baseElements),
-          },
-          recentSays: framesRef.current
-            .slice(Math.max(0, cur - 4), cur + 1)
-            .map((item) => item.say),
-        };
-        turn = await requestCoachTurn({
-          settings: settingsRef.current,
-          context,
-          signal: controller.signal,
-        });
-        if (token !== runTokenRef.current) return;
-      }
-
-      const result = applyCoachOps(baseElements, turn, { mode: "main", step: nextStepNo });
-      const newFrame: Frame = {
-        id: makeId(),
-        elements: result.elements,
-        say: turn.say,
-        stage: turn.stage,
-        done: Boolean(turn.done),
-        step: nextStepNo,
-      };
-      setFramesSync([...framesRef.current.slice(0, cur + 1), newFrame]);
-      setCursorSync(cur + 1);
-      setPhaseSync("STEPPING");
-      setLoadingSync(null);
-      if (turn.title) setLessonTitleSync(turn.title);
-      applyScene(result.elements);
-    } catch (error) {
-      if (token !== runTokenRef.current) return;
-      setLoadingSync(null);
-      if (isAbortedError(error)) return;
-      showError(error, () => void requestNext());
-    }
   }
 
   async function askQuestion(rawInput?: string) {
@@ -483,6 +419,8 @@ export default function App() {
     const cur = cursorRef.current;
     const currentFrame = framesRef.current[cur];
     if (!currentFrame) return;
+    // Prior Q&A on this step (e.g. asked, returned to main, asking again).
+    const priorQa = currentFrame.qaHistory ?? [];
 
     const question = (
       rawInput !== undefined ? rawInput : input
@@ -539,6 +477,7 @@ export default function App() {
             .map((item) => item.say),
           question: safeQuestion,
           redMarks,
+          qaHistory: priorQa,
           hasImage: Boolean(imageDataUrl),
         };
         turn = await requestCoachTurn({
@@ -556,6 +495,14 @@ export default function App() {
         qaRound: 1,
         dimExisting: false,
       });
+      const exchange: QaExchange = { question: safeQuestion, answer: turn.say };
+      const nextHistory = [...priorQa, exchange];
+      // Remember the Q&A on this step: it unlocks "rewrite from here".
+      setFramesSync(
+        framesRef.current.map((item, index) =>
+          index === cur ? { ...item, qaHistory: nextHistory } : item,
+        ),
+      );
       const qaInfo: QaInfo = {
         // Keep coach elements erased during this QA branch erased across
         // follow-ups; the saved main-line frame stays untouched.
@@ -566,7 +513,7 @@ export default function App() {
         say: turn.say,
         stage: turn.stage,
         lastQuestion: safeQuestion,
-        history: [{ question: safeQuestion, answer: turn.say }],
+        history: nextHistory,
       };
       setQaSync(qaInfo);
       setPhaseSync("QA_BRANCH");
@@ -665,6 +612,13 @@ export default function App() {
         qaRound,
         dimExisting: false,
       });
+      const exchange: QaExchange = { question: safeQuestion, answer: turn.say };
+      const nextHistory = [...qaNow.history, exchange];
+      setFramesSync(
+        framesRef.current.map((item, index) =>
+          index === cur ? { ...item, qaHistory: nextHistory } : item,
+        ),
+      );
       const nextQa: QaInfo = {
         ...qaNow,
         baseElements: removeQaElements(result.elements),
@@ -672,7 +626,7 @@ export default function App() {
         say: turn.say,
         stage: turn.stage,
         lastQuestion: safeQuestion,
-        history: [...qaNow.history, { question: safeQuestion, answer: turn.say }],
+        history: nextHistory,
       };
       setQaSync(nextQa);
       setLoadingSync(null);
@@ -766,6 +720,134 @@ export default function App() {
     applyScene([...cloneElements(nextFrame.elements), ...cloneElements(carried)]);
   }
 
+  /** Outline jump: works across the whole cached lesson, even from a QA branch. */
+  function jumpTo(target: number) {
+    if (loadingRef.current) return;
+    const phaseNow = phaseRef.current;
+    if (phaseNow === "IDLE") return;
+    if (!Number.isInteger(target) || target < 0 || target >= framesRef.current.length) return;
+
+    const wasQa = phaseNow === "QA_BRANCH";
+    const qaFrame = wasQa ? qaRef.current?.frameIndex ?? -1 : -1;
+    if (wasQa) {
+      // Keep red strokes drawn during QA on that step, drop temp QA marks.
+      exitQa();
+      // Clicking the step we are already on simply returns to the main line.
+      if (target === qaFrame) return;
+    }
+    const now = cursorRef.current;
+    if (target === now) return;
+    const all = framesRef.current;
+    const currentFrame = all[now];
+    if (!currentFrame) return;
+
+    const sceneNow = removeQaElements(
+      boardRef.current?.getElements() ?? cloneElements(currentFrame.elements),
+    );
+    const updated = all.map((item, index) =>
+      index === now ? { ...item, elements: cloneElements(sceneNow) } : item,
+    );
+    setFramesSync(updated);
+    clearToast();
+    setPenSync(false);
+    setInput("");
+
+    const targetFrame = updated[target];
+    if (!targetFrame) return;
+    setCursorSync(target);
+
+    let nextScene = cloneElements(targetFrame.elements);
+    if (target > now) {
+      // Carry freshly drawn red circles forward, dimmed, like navigateForward.
+      const ids = new Set(nextScene.map((el) => el.id));
+      const carried = sceneNow
+        .filter((el) => sourceOf(el) === "user-red" && !ids.has(el.id))
+        .map((el) => ({ ...el, opacity: 35 }));
+      nextScene = [...nextScene, ...carried.map((el) => cloneElements([el])[0])];
+    }
+    applyScene(nextScene);
+  }
+
+  /**
+   * Rewrites the current step and everything after it. Prefix frames (and
+   * their red marks) stay untouched; on success the old continuation and this
+   * step's Q&A are replaced. Failure or cancel leaves the current view as-is.
+   */
+  async function rewriteFromHere() {
+    if (loadingRef.current) return;
+    const phaseNow = phaseRef.current;
+    if (phaseNow !== "STEPPING" && phaseNow !== "QA_BRANCH") return;
+    if (activeModeRef.current !== "api") return;
+
+    const cur = cursorRef.current;
+    const frame = framesRef.current[cur];
+    if (!frame) return;
+    const qaNow = phaseNow === "QA_BRANCH" ? qaRef.current : null;
+    const qaHistory = qaNow ? qaNow.history : frame.qaHistory ?? [];
+    if (qaHistory.length === 0) return;
+
+    const currentSettings = settingsRef.current;
+    if (!canUseApi(currentSettings)) {
+      setSettingsOpen(true);
+      showInfo("改写后续需要先接入模型。");
+      return;
+    }
+
+    const prefixFrames = framesRef.current.slice(0, cur);
+    const baseElements = cur > 0 ? cloneElements(prefixFrames[cur - 1].elements) : [];
+    const toSummary = (item: Frame): PlanStepSummary => ({
+      step: item.step,
+      ...(item.stage ? { stage: item.stage } : {}),
+      say: item.say,
+    });
+    const context: CoachRevisionRequestContext = {
+      problem: problemRef.current,
+      ...(lessonTitleRef.current ? { title: lessonTitleRef.current } : {}),
+      step: frame.step,
+      board: {
+        width: BOARD_WIDTH,
+        height: BOARD_HEIGHT,
+        elements: summarizeBoard(baseElements),
+      },
+      prefix: prefixFrames.map(toSummary),
+      qaHistory: qaHistory.map((item) => ({ ...item })),
+      oldSteps: framesRef.current.slice(cur).map(toSummary),
+    };
+
+    const { token, controller } = beginRun();
+    clearToast();
+    setPenSync(false);
+    setLoadingSync("rewrite");
+
+    try {
+      const plan = await requestCoachRevision({
+        settings: currentSettings,
+        context,
+        signal: controller.signal,
+      });
+      if (token !== runTokenRef.current) return;
+      if (!Array.isArray(plan.steps) || plan.steps.length === 0) {
+        throw new Error("改写结果为空");
+      }
+      const rebuilt = buildFramesFromSteps(plan.steps, baseElements, cur + 1);
+      const nextFrames = [...framesRef.current.slice(0, cur), ...rebuilt];
+      setFramesSync(nextFrames);
+      setCursorSync(cur);
+      setQaSync(null);
+      setPhaseSync("STEPPING");
+      setLoadingSync(null);
+      setInput("");
+      if (plan.title) setLessonTitleSync(plan.title);
+      applyScene(nextFrames[cur].elements);
+      showInfo(`已从第 ${cur + 1} 步重写完，后面一共 ${rebuilt.length} 步。`);
+    } catch (error) {
+      if (token !== runTokenRef.current) return;
+      setLoadingSync(null);
+      if (isAbortedError(error)) return;
+      showError(error, () => void rewriteFromHere());
+    }
+  }
+
   function handleNext() {
     if (loadingRef.current) return;
     const phaseNow = phaseRef.current;
@@ -787,9 +869,7 @@ export default function App() {
     }
     if (frame.done) {
       setResetOpen(true);
-      return;
     }
-    void requestNext();
   }
 
   function handleSubmit(event: FormEvent) {
@@ -887,7 +967,11 @@ export default function App() {
         : IDLE_SUBTITLE;
   const subtitleMuted = phase === "IDLE" && !loading;
   const subtitleKicker = loading
-    ? "落笔中"
+    ? loading === "rewrite"
+      ? "重写中"
+      : loading === "start"
+        ? "备课中"
+        : "落笔中"
     : phase === "QA_BRANCH"
       ? "答疑"
       : "教练";
@@ -909,8 +993,7 @@ export default function App() {
     badgeTone = "qa";
   } else if (phase === "STEPPING" && currentFrame) {
     const replay = cursor < frames.length - 1;
-    const total = activeMode === "demo" ? DEMO_LESSON.turns.length : null;
-    const stepPart = `第 ${cursor + 1}${total ? ` / ${total}` : ""} 笔`;
+    const stepPart = `第 ${cursor + 1} / ${frames.length} 笔`;
     const parts = [replay ? `回看 · ${stepPart}` : stepPart];
     if (currentFrame.stage) parts.push(currentFrame.stage);
     if (currentFrame.done && !replay) {
@@ -941,6 +1024,20 @@ export default function App() {
   const primaryDisabled =
     isBusy || (phase === "IDLE" && input.trim().length === 0);
 
+  // Only steps the user actually asked about unlock the manual rewrite entry,
+  // and only API lessons can rewrite (the offline demo is read-only).
+  const rewriteUnlocked =
+    activeMode === "api" &&
+    cursor >= 0 &&
+    (phase === "STEPPING" || phase === "QA_BRANCH") &&
+    (currentFrame?.qaHistory.length ?? 0) > 0;
+
+  const outlineSteps: OutlineStep[] = frames.map((item) => ({
+    say: item.say,
+    stage: item.stage,
+    asked: item.qaHistory.length > 0,
+  }));
+
   const inputPlaceholder =
     phase === "IDLE"
       ? "把算法题贴进来，比如：合并果子，每次合并两堆，求最小总代价…"
@@ -948,7 +1045,7 @@ export default function App() {
         ? "还想追问什么？也可以再圈一处（不填就直接追问）"
         : "哪里没跟上？先圈一下，再补一句（不填也行）";
 
-  const holdOpen = settingsOpen || resetOpen;
+  const holdOpen = settingsOpen || resetOpen || diagnosticsOpen;
 
   const retryToast = () => {
     const action = retryActionRef.current;
@@ -982,10 +1079,22 @@ export default function App() {
           </span>
         </div>
 
-        <div className="lesson-meta" title={lessonTitle || "新题 · 空画板"}>
-          <span className={`lesson-status-dot${phase === "QA_BRANCH" ? " qa" : phase === "IDLE" ? " idle" : ""}`} />
-          <span className="lesson-title">{lessonTitle || "新题 · 空画板"}</span>
-          {phase === "QA_BRANCH" && <span className="lesson-flag">主线已挂起</span>}
+        <div className="top-center">
+          <div className="lesson-meta" title={lessonTitle || "新题 · 空画板"}>
+            <span className={`lesson-status-dot${phase === "QA_BRANCH" ? " qa" : phase === "IDLE" ? " idle" : ""}`} />
+            <span className="lesson-title">{lessonTitle || "新题 · 空画板"}</span>
+            {phase === "QA_BRANCH" && <span className="lesson-flag">主线已挂起</span>}
+          </div>
+          {frames.length > 0 && (phase === "STEPPING" || phase === "QA_BRANCH") && (
+            <PlanOutline
+              steps={outlineSteps}
+              cursor={Math.max(0, cursor)}
+              qaActive={phase === "QA_BRANCH"}
+              demoMode={activeMode === "demo"}
+              disabled={isBusy}
+              onJump={jumpTo}
+            />
+          )}
         </div>
 
         <nav className="top-actions" aria-label="讲解控制">
@@ -1204,7 +1313,7 @@ export default function App() {
                   <span />
                   <span />
                 </div>
-                <p>正在读题，第一笔马上落下…</p>
+                <p>正在备整堂课，想好全部步骤再开讲…</p>
               </div>
             )}
 
@@ -1304,11 +1413,22 @@ export default function App() {
                   {toast.tone === "error" ? "!" : "i"}
                 </span>
                 <span className="toast-text">{toast.message}</span>
+                {toast.tone === "error" && getCoachLog().length > 0 && (
+                  <button
+                    type="button"
+                    data-board-ui
+                    className="toast-action toast-diag"
+                    onClick={() => setDiagnosticsOpen(true)}
+                    title="查看模型原始回复片段和校验错误"
+                  >
+                    原因
+                  </button>
+                )}
                 {toast.hasRetry && (
                   <button
                     type="button"
                     data-board-ui
-                    className="toast-action"
+                    className="toast-action toast-retry"
                     onClick={retryToast}
                   >
                     <RotateCcw size={13} strokeWidth={2.2} />
@@ -1388,6 +1508,18 @@ export default function App() {
               </button>
             ) : null}
 
+            {phase !== "IDLE" && rewriteUnlocked && !isBusy ? (
+              <button
+                type="button"
+                className="btn ghost rewrite-btn"
+                onClick={() => void rewriteFromHere()}
+                title="保留前面已确认的步骤与红圈，从当前这一步起重写后面的讲解"
+              >
+                <Sparkles size={15} strokeWidth={2.1} />
+                <span>重写后面</span>
+              </button>
+            ) : null}
+
             {phase === "IDLE" && !isBusy && (
               <button
                 type="button"
@@ -1435,6 +1567,9 @@ export default function App() {
           onClose={() => setSettingsOpen(false)}
           onSave={handleSaveSettings}
         />
+      )}
+      {diagnosticsOpen && (
+        <DiagnosticsModal open onClose={() => setDiagnosticsOpen(false)} />
       )}
       <ConfirmDialog
         open={resetOpen}

@@ -7,6 +7,10 @@ export const BOARD_HEIGHT = 600;
 /** Hard protocol limits. */
 export const MAX_SAY_LENGTH = 40;
 export const MAX_OPS = 2;
+export const MIN_PLAN_STEPS = 4;
+export const MAX_PLAN_STEPS = 10;
+export const MIN_REVISION_STEPS = 1;
+export const MAX_REVISION_STEPS = 10;
 
 /** Red pen colour, shared by the tool rail, adapter and QA annotations. */
 export const RED_PEN_COLOR = "#e03131";
@@ -93,6 +97,28 @@ export interface CoachTurn {
   done?: boolean;
 }
 
+/** One step of a full lesson plan (same shape as a turn, without a title). */
+export interface CoachStep {
+  say: string;
+  ops: CoachOp[];
+  stage?: string;
+  /** Only the last step carries `done: true`. */
+  done?: boolean;
+}
+
+/** The whole lesson generated in one shot: a title plus 4~10 steps. */
+export interface CoachPlan {
+  title?: string;
+  steps: CoachStep[];
+}
+
+/** Compact description of one step, used for prefix / old-steps context. */
+export interface PlanStepSummary {
+  step: number;
+  stage?: string;
+  say: string;
+}
+
 /** ------------------------------------------------------------------ */
 /** Context sent to the model (and used by the offline demo).           */
 /** ------------------------------------------------------------------ */
@@ -123,6 +149,31 @@ export interface RedMarkContext {
 export interface QaExchange {
   question: string;
   answer: string;
+}
+
+/** Request context for the one-shot full-lesson request. */
+export interface CoachPlanRequestContext {
+  problem: string;
+}
+
+/** Request context for rewriting the remaining steps from the current one. */
+export interface CoachRevisionRequestContext {
+  problem: string;
+  title?: string;
+  /** 1-based number of the step being rewritten. */
+  step: number;
+  /** Board state right before the rewritten step (the previous frame). */
+  board: {
+    width: number;
+    height: number;
+    elements: BoardItem[];
+  };
+  /** Already-confirmed steps before the rewritten one. */
+  prefix: PlanStepSummary[];
+  /** Questions and answers collected on the step being rewritten. */
+  qaHistory: QaExchange[];
+  /** Old steps from the rewritten one to the end of the lesson. */
+  oldSteps: PlanStepSummary[];
 }
 
 export interface CoachRequestContext {

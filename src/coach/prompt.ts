@@ -6,11 +6,15 @@ import {
   BOARD_HEIGHT,
   BOARD_WIDTH,
   type ChatMessage,
+  type CoachPlanRequestContext,
   type CoachRequestContext,
+  type CoachRevisionRequestContext,
 } from "./types";
 
 const MAX_RECENT_SAYS = 6;
 const MAX_QA_HISTORY = 4;
+const MAX_PREFIX_STEPS = 12;
+const MAX_OLD_STEPS = 12;
 
 /* ------------------------------------------------------------------ */
 /* System prompt                                                        */
@@ -19,7 +23,7 @@ const MAX_QA_HISTORY = 4;
 const SHARED_ROLE = `你是「粉笔教练」，坐在黑板前的算法教练。对面是一个正在自己动脑解题的人，不是来听讲的学生。你说话直接、口语、带点冷幽默，像坐在旁边的真人同伴：看他快踩坑就顺手画个反例，卡住了就轻轻推一把；从不居高临下，也从不背课本。
 
 【怎么带人】
-- 每回合只做一件事：只落 1~2 笔，只说 1 句话（say ≤40 字，含标点），说完立刻停住等对方反应。绝不一口气讲完整道题，不自问自答。
+- 每步只做一件事：只落 1~2 笔，只说 1 句话（say ≤40 字，含标点），说完立刻停住等对方反应。绝不一口气在字幕里讲完整道题，不自问自答。
 - 永远走「痛点 → 试错/反例 → 转向」：先用一个会翻车的小数据或矛盾，让他真切感到现在的做法哪里疼；再顺着他试到撞墙，最后才一推转向正解。讲成「一个人此刻正在踩坑」的现场，不是事后总结。
 - 一次只推进一小步：笔迹给画面，字幕点破关键。
 
@@ -28,22 +32,36 @@ const SHARED_ROLE = `你是「粉笔教练」，坐在黑板前的算法教练�
 - 禁止 emoji、Markdown、LaTeX 公式、代码块、编号列表；字幕用短句口语，别堆括号注释，别复述题目原文。
 - 不要客套铺垫（「好的」「没问题」「接下来我们」都省掉），别说「作为 AI」。`;
 
-const PROTOCOL_BLOCK = `【输出协议】
-只输出一个 JSON 对象，不要 Markdown 代码块，不要任何解释或前后缀。字段：
-- say：必填，本回合唯一的一句话，≤40 字（含标点）。
-- ops：必填，按落笔顺序 1~2 个原子笔迹。
-- stage：可选，≤8 字阶段名，如「摆数据」「试错」「破局」「落地」。
-- title：可选，≤16 字短标题，仅首回合给。
-- done：可选，只接受 true，仅主线最后一笔给。
-ops 元素只能是这五种：
+const OPS_BLOCK = `【笔迹格式】
+ops 里每个元素只能是这五种原子操作（字段就是 JSON 键名）：
 {"type":"add_rect","id":"r1","x":120,"y":80,"w":180,"h":72,"text":"排序","color":"#1971c2"}
 {"type":"add_ellipse","id":"e1","x":140,"y":90,"w":160,"h":72,"text":"边界","color":"#e8590c"}
 {"type":"add_arrow","id":"a1","from":"r1","to":"r2","text":"比较","color":"#1e1e1e"}
 {"type":"add_text","id":"t1","x":60,"y":40,"text":"n=5","color":"#1e1e1e","fontSize":24}
 {"type":"erase","ids":["r1","e2"]}
-坐标基于 1000×600，安全边距 40；新图形优先 60~300 宽、56~120 高；字号：标题 24~28，节点文字 22~28，批注 18~22。
-颜色只用调色板：#1e1e1e #1971c2 #0c8599 #2f9e44 #e8590c #5f3dc4 #e03131 #f08c00；红色 #e03131 只留给答疑和强调。
-新元素 id 用「短英文+数字」（如 r1、e2、t3），不得与画板已有 id 冲突；add_arrow 的 from/to 必须指向画板已有 id 或本回合新增的 id。`;
+- 坐标基于 1000×600，安全边距 40；新图形优先 60~300 宽、56~120 高；字号：标题 24~28，节点文字 22~28，批注 18~22。
+- 颜色只用调色板：#1e1e1e #1971c2 #0c8599 #2f9e44 #e8590c #5f3dc4 #e03131 #f08c00；红色 #e03131 只留给答疑和强调。
+- 新元素 id 用「短英文+数字」（如 r1、e2、t3），不得与画板已有 id 冲突；add_arrow 的 from/to 必须指向画板已有 id 或本回合新增的 id。`;
+
+const TURN_PROTOCOL_BLOCK = `【单回合输出协议】
+只输出一个 JSON 对象，不要 Markdown 代码块，不要任何解释或前后缀。字段：
+- say：必填，本回合唯一的一句话（即底部字幕），≤40 字（含标点）。
+- ops：必填，按落笔顺序 1~2 个原子笔迹（上面的五种）。
+- stage：可选，≤8 字阶段名，如「摆数据」「试错」「破局」「落地」。
+- title：可选，≤16 字短标题，仅首回合给。
+- done：可选，只接受 true，仅主线最后一笔给。`;
+
+const PLAN_PROTOCOL_BLOCK = `【整份教案输出协议】
+只输出一个 JSON 对象，不要 Markdown 代码块、不要解释、不要外层数组。下面 4 步示例（只示意结构）：
+{"title":"合并果子 · 贪心","steps":[
+{"stage":"摆数据","say":"先摆两堆：2 和 4，先合谁？","ops":[{"type":"add_rect","id":"r1","x":80,"y":160,"w":96,"h":64,"text":"2","color":"#1971c2"},{"type":"add_rect","id":"r2","x":200,"y":160,"w":96,"h":64,"text":"4","color":"#1971c2"}]},
+{"stage":"试错","say":"直接合 2 和 4，先花掉 6。","ops":[{"type":"add_arrow","id":"a1","from":"r1","to":"r2","text":"2+4=6","color":"#e8590c"}]},
+{"stage":"破局","say":"擦掉旧的，把 6 留在桌面等下一轮。","ops":[{"type":"erase","ids":["r1","r2"]},{"type":"add_rect","id":"r3","x":80,"y":160,"w":96,"h":64,"text":"6","color":"#0c8599"}]},
+{"stage":"落地","say":"每次只合最小的两堆，代价就最小。","ops":[{"type":"add_text","id":"t1","x":80,"y":320,"text":"贪心：每次合最小两堆","color":"#2f9e44","fontSize":24}],"done":true}
+]}
+- 实际必须写 4~10 步，每步都按这个形状写完整。title 可选、≤16 字；每步只含 stage（≤8 字）、say（≤40 字，含标点）、ops（1~2 个上面列出的原子操作），以及最后一步的 "done": true；不要多余字段。
+- JSON 必须严格合法：不要尾逗号、不要注释，字符串里的换行写成 \\n；ops 必须是数组，不能写成单个对象。
+- 每一笔按顺序叠加到同一块黑板上：旧笔迹自动变淡到 35%；该擦的旧草稿用 erase 擦掉，别让板书越叠越乱。`;
 
 const LAYOUT_BLOCK = `【板书布局】
 - 画板现有元素随请求给出；新笔迹别压住旧元素和底部字幕区，优先落在空白区；横向流程从左到右，推导、旁注放下方或右侧。
@@ -57,18 +75,41 @@ const MAIN_BLOCK = `【主线模式】
 - 按「摆数据 → 试错/反例 → 破局 → 落地」一小步一小步走，阶段名写进 stage；别跳过试错直接甩结论。
 - 不要重复 recent_says 里刚说过的话，也不要重画已有的元素。`;
 
+const PLAN_BLOCK = `【整堂备课模式】
+- 你这次要一次备完整堂课，而不是只落一笔：根据题目直接输出从开场到收尾的完整步骤序列（4~10 步），用户之后会本地逐步回放。
+- 每一步仍然只有 1~2 笔 + 1 句话（say ≤40 字）：笔迹给画面，字幕点破关键。整堂课按「摆数据（痛点）→ 试错/反例 → 破局/转向 → 落地」推进，别跳过试错直接甩结论；每一步都在现场带人，不是事后总结。
+- 不要提问、不输出选项、不征求同意；相邻步骤别重复同一句话。
+- 先规划整块板书：1000×600 内怎样从开场排到收尾，哪些旧草稿该用 erase 清掉，别让后面的笔迹压住前面的元素或底部字幕区。
+- 一般写 6~8 步最稳，别硬凑满 10 步；宁可少而完整，也不要写到一半断掉。
+- 全篇新元素 id 唯一；箭头 from/to 只能指向更早步骤或本步先出现的 id。最后一步带 "done": true 收尾。`;
+
+const REVISION_BLOCK = `【改写后续模式】
+- 用户在「当前步（step）」提过问，现在要你把从当前步到结尾的全部内容重写：输出替换用的 steps（1~10 步），其中第 1 个替换步就是当前这一步。
+- 已确认的前缀（prefix 列出的前面步骤及其板书）绝对不能动：不要重讲 prefix，不要重画、也不要试图 erase board 里已有的元素或用户红笔；board 就是当前步开始前（上一帧）的黑板状态，顺着它往下画。
+- 先读 qa_history：用户卡在哪里、之前怎么答的都要照顾到，换一种更顺的讲法，别绕回原来的坑。
+- 参考 old_steps（旧版从当前步到结尾）决定保留什么、丢掉什么，但别照抄原句；新后续步数可增可减，但每一步仍只有 1~2 笔 + 1 句 ≤40 字，最后一步带 "done": true。
+- 当前画面是 base：新元素 id 不得与 board 已有 id 冲突；箭头 from/to 只能指向 board 已有 id 或本段更早出现的 id。同一段里画错的草稿可以用 erase 擦掉，但只擦本段自己新加的。`;
+
 const QA_BLOCK = `【答疑模式】
-- 主线此刻已挂起：不推进主线，不讲下一阶段，只回答 question 这一件事。
+- 主线此刻已挂起：不推进主线，不讲下一阶段，只回答 question 这一件事；输入里只有当前步及之前的板书，没有后续步骤，不要猜测或剧透还没讲的内容。
 - 先读 question，再结合 board、red_marks 和附带的画板截图；有截图就看清楚红圈圈住的是哪个元素，在它旁边就地作答。
 - 本回合最多 1~2 笔，所有笔迹必须用红色 #e03131：先用 add_ellipse 圈住或 add_arrow 指向相关位置，再配一句极短文字（≤12 字），或直接就地写批注。
 - red_marks 不为空时，尽量在红笔圈画的区域附近就地批注（点出圈里的关键、补个数字或符号）；用户没有红笔圈画，就在与问题最相关的元素旁或右下空白处简短批注。
 - 需要时也可以 erase：可以擦掉自己前面画得多余或不合适的红笔批注；用户红笔、擦不到的 id 会被系统忽略，别反复试。不要输出 "done": true。
 - 不要重复 qa_history 里说过的回答，追问就接着上一轮说。答完即停，等用户继续追问或回到主线。`;
 
-/** Builds the system prompt for either the main line or a QA interruption. */
-export function buildSystemPrompt(mode: "main" | "qa"): string {
+export type PromptMode = "main" | "qa" | "plan" | "revision";
+
+/** Builds the system prompt for single turns, full plans or revisions. */
+export function buildSystemPrompt(mode: PromptMode): string {
+  if (mode === "plan") {
+    return [SHARED_ROLE, OPS_BLOCK, PLAN_PROTOCOL_BLOCK, LAYOUT_BLOCK, PLAN_BLOCK].join("\n\n");
+  }
+  if (mode === "revision") {
+    return [SHARED_ROLE, OPS_BLOCK, PLAN_PROTOCOL_BLOCK, REVISION_BLOCK].join("\n\n");
+  }
   const modeBlock = mode === "qa" ? QA_BLOCK : MAIN_BLOCK;
-  return [SHARED_ROLE, PROTOCOL_BLOCK, LAYOUT_BLOCK, modeBlock].join("\n\n");
+  return [SHARED_ROLE, OPS_BLOCK, TURN_PROTOCOL_BLOCK, LAYOUT_BLOCK, modeBlock].join("\n\n");
 }
 
 /* ------------------------------------------------------------------ */
@@ -132,7 +173,7 @@ function composeUserPrompt(ctx: CoachRequestContext, hasImage: boolean): string 
 
   lines.push(
     isQa
-      ? "轮到你上黑板答疑了。先读 question 和红笔位置，再落笔。"
+      ? "轮到你上黑板答疑了。先读 question 和红笔位置，再落笔；只答当前这步，别谈还没讲到的内容。"
       : "轮到你落下一笔了。看完上下文直接给出下一步，不要提问。",
   );
   lines.push("");
@@ -194,5 +235,100 @@ export function buildCoachMessages(ctx: CoachRequestContext, imageDataUrl?: stri
         { type: "image_url", image_url: { url: imageDataUrl as string } },
       ],
     },
+  ];
+}
+
+/* ------------------------------------------------------------------ */
+/* Full lesson plan & revision prompts                                  */
+/* ------------------------------------------------------------------ */
+
+function buildPlanPayload(ctx: CoachPlanRequestContext): Record<string, unknown> {
+  return {
+    problem: truncateText(String(ctx?.problem ?? ""), 1200),
+    board: { width: BOARD_WIDTH, height: BOARD_HEIGHT, elements: [] },
+  };
+}
+
+/** User prompt for the one-shot full-lesson request. */
+export function buildPlanUserPrompt(ctx: CoachPlanRequestContext): string {
+  const payload = buildPlanPayload(ctx);
+  return [
+    "轮到你一次备完整堂课了：把从开场到收尾的全部步骤一次写好，用户之后会本地逐步回放，不再逐步问你。",
+    "",
+    "当前上下文（JSON）：",
+    JSON.stringify(payload),
+    "",
+    '只输出一个 JSON 对象：{"title":"…","steps":[…]}；steps 4~10 步，每步 say ≤40 字、ops 1~2 个；最后一步带 "done": true，其余步不要带；全篇新元素 id 唯一，箭头只能连更早步骤或本步先出现的 id；JSON 严格合法，不要尾逗号。',
+  ].join("\n");
+}
+
+/** Messages for the one-shot full-lesson request. */
+export function buildPlanMessages(ctx: CoachPlanRequestContext): ChatMessage[] {
+  return [
+    { role: "system", content: buildSystemPrompt("plan") },
+    { role: "user", content: buildPlanUserPrompt(ctx) },
+  ];
+}
+
+function summarizeSteps(steps: unknown, limit: number): Array<{ step: number; stage?: string; say: string }> {
+  if (!Array.isArray(steps)) return [];
+  return steps.slice(0, limit).map((entry) => {
+    const item = (entry && typeof entry === "object" ? entry : {}) as {
+      step?: unknown;
+      stage?: unknown;
+      say?: unknown;
+    };
+    const summary: { step: number; stage?: string; say: string } = {
+      step: Number.isFinite(item.step) ? Math.trunc(item.step as number) : 0,
+      say: truncateText(String(item.say ?? ""), 80),
+    };
+    if (typeof item.stage === "string" && item.stage.trim()) {
+      summary.stage = truncateText(item.stage.trim(), 16);
+    }
+    return summary;
+  });
+}
+
+function buildRevisionPayload(ctx: CoachRevisionRequestContext): Record<string, unknown> {
+  const rawElements = ctx.board && Array.isArray(ctx.board.elements) ? ctx.board.elements : [];
+  return {
+    problem: truncateText(String(ctx?.problem ?? ""), 1200),
+    title: ctx.title ? truncateText(String(ctx.title), 40) : null,
+    step: Number.isFinite(ctx.step) ? ctx.step : 1,
+    board: {
+      width: ctx.board && Number.isFinite(ctx.board.width) ? ctx.board.width : BOARD_WIDTH,
+      height: ctx.board && Number.isFinite(ctx.board.height) ? ctx.board.height : BOARD_HEIGHT,
+      elements: rawElements,
+    },
+    prefix: summarizeSteps(ctx.prefix, MAX_PREFIX_STEPS),
+    qa_history: (Array.isArray(ctx.qaHistory) ? ctx.qaHistory : [])
+      .slice(-MAX_QA_HISTORY)
+      .map((entry) => ({
+        question: truncateText(String(entry?.question ?? ""), 200),
+        answer: truncateText(String(entry?.answer ?? ""), 160),
+      })),
+    old_steps: summarizeSteps(ctx.oldSteps, MAX_OLD_STEPS),
+  };
+}
+
+/** User prompt for rewriting the current step and everything after it. */
+export function buildRevisionUserPrompt(ctx: CoachRevisionRequestContext): string {
+  const payload = buildRevisionPayload(ctx);
+  const stepNo = payload.step as number;
+  return [
+    `轮到你重写后续了：用户在第 ${stepNo} 步提过问，请从这个当前步开始一直重写到结尾；前面已确认的步骤保持不动。`,
+    "",
+    "当前上下文（JSON）：",
+    JSON.stringify(payload),
+    "",
+    '只输出一个 JSON 对象：{"title":"…","steps":[…]}。steps 是替换当前步及之后的完整序列（1~10 步），第 1 个替换步就是当前步；每步 say ≤40 字、ops 1~2 个；prefix 和 board 上已有的板书不要重讲、不要擦；新元素 id 不要和 board 已有 id 冲突；最后一步带 "done": true。',
+  ].join("\n");
+}
+
+/** Messages for rewriting the current step and everything after it. */
+export function buildRevisionMessages(ctx: CoachRevisionRequestContext): ChatMessage[] {
+  return [
+    { role: "system", content: buildSystemPrompt("revision") },
+    { role: "user", content: buildRevisionUserPrompt(ctx) },
   ];
 }

@@ -3,11 +3,20 @@ import {
   CoachApiError,
   describeCoachError,
   getCoachLog,
+  requestCoachPlan,
+  requestCoachRevision,
   requestCoachTurn,
   resolveChatEndpoint,
 } from "./client";
 import { CoachProtocolError } from "./protocol";
-import type { ApiSettings, CoachErrorKind, CoachRequestContext, CoachTurn } from "./types";
+import type {
+  ApiSettings,
+  CoachErrorKind,
+  CoachPlanRequestContext,
+  CoachRequestContext,
+  CoachRevisionRequestContext,
+  CoachTurn,
+} from "./types";
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                              */
@@ -673,5 +682,312 @@ describe("describeCoachError", () => {
     expect(describeCoachError(new DOMException("aborted", "AbortError"))).toBe(expected.aborted);
     expect(describeCoachError({ name: "TimeoutError" })).toBe(expected.timeout);
     expect(describeCoachError({ kind: "rate" })).toBe(expected.rate);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Full lesson plan request                                             */
+/* ------------------------------------------------------------------ */
+
+const PLAN_TXT = { type: "add_text", x: 100, y: 100, text: "n", fontSize: 22, color: "#1971c2" } as const;
+
+function planSteps(count = 4): Array<Record<string, unknown>> {
+  return Array.from({ length: count }, (_, i) => ({
+    say: `第 ${i + 1} 句讲解。`,
+    ops: [{ ...PLAN_TXT }],
+    stage: "试错",
+    ...(i === count - 1 ? { done: true } : {}),
+  }));
+}
+
+function goodPlan(count = 4): Record<string, unknown> {
+  return { title: "合并果子 · 贪心", steps: planSteps(count) };
+}
+
+function makePlanCtx(): CoachPlanRequestContext {
+  return { problem: "合并果子：每次合并两堆，求最小总代价。" };
+}
+
+function makeRevisionCtx(overrides: Partial<CoachRevisionRequestContext> = {}): CoachRevisionRequestContext {
+  return {
+    problem: "合并果子：每次合并两堆，求最小总代价。",
+    title: "合并果子 · 贪心",
+    step: 3,
+    board: {
+      width: 1000,
+      height: 600,
+      elements: [{ id: "p2", type: "rect", x: 64, y: 170, w: 98, h: 76, text: "2", color: "#1971c2" }],
+    },
+    prefix: [
+      { step: 1, stage: "摆数据", say: "先摆两堆。" },
+      { step: 2, stage: "摆数据", say: "再把另外两堆摆上。" },
+    ],
+    qaHistory: [{ question: "为什么不是先合 7 和 9？", answer: "先合大的会多花 3 点代价。" }],
+    oldSteps: [
+      { step: 3, stage: "试错", say: "试试先合 2 和 4。" },
+      { step: 4, stage: "落地", say: "所以答案是 41。" },
+    ],
+    ...overrides,
+  };
+}
+
+describe("requestCoachPlan", () => {
+  it("sends a one-shot plan request with 4500 max_tokens and returns the parsed plan", async () => {
+    const fetchImpl = createFetch(completion(JSON.stringify(goodPlan())));
+    const result = await requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl });
+
+    expect(result.title).toBe("合并果子 · 贪心");
+    expect(result.steps).toHaveLength(4);
+    expect(result.steps[3].done).toBe(true);
+    expect(result.steps[0].done).toBeUndefined();
+
+    expect(fetchImpl.mock.calls).toHaveLength(1);
+    const [url, init] = fetchImpl.mock.calls[0];
+    expect(url).toBe("https://api.example.com/v1/chat/completions");
+    const body = JSON.parse(init.body as string) as Record<string, any>;
+    expect(body.model).toBe("chalk-model");
+    expect(body.temperature).toBe(0.6);
+    expect(body.max_tokens).toBe(4500);
+    expect(body.stream).toBe(false);
+    expect(Object.keys(body).sort()).toEqual(["max_tokens", "messages", "model", "stream", "temperature"]);
+    expect(body.messages).toHaveLength(2);
+    expect(body.messages[0].role).toBe("system");
+    expect(body.messages[0].content).toContain("【整堂备课模式】");
+    expect(body.messages[1].role).toBe("user");
+    expect(body.messages[1].content).toContain('"problem"');
+    expect(body.messages[1].content).toContain("合并果子");
+  });
+
+  it("extracts a plan wrapped in a code fence", async () => {
+    const fenced = "给你整堂课：\n```json\n" + JSON.stringify(goodPlan(5)) + "\n```";
+    const fetchImpl = createFetch(completion(fenced));
+    const result = await requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl });
+    expect(result.steps).toHaveLength(5);
+    expect(fetchImpl.mock.calls).toHaveLength(1);
+  });
+
+  it("repairs an invalid plan once and returns the fixed plan", async () => {
+    const bad = JSON.stringify(goodPlan(3)); // too few steps
+    const good = JSON.stringify(goodPlan(5));
+    const fetchImpl = createFetch(completion(bad), completion(good));
+    const result = await requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl });
+
+    expect(result.steps).toHaveLength(5);
+    expect(fetchImpl.mock.calls).toHaveLength(2);
+    const retryBody = JSON.parse(fetchImpl.mock.calls[1][1].body as string);
+    expect(retryBody.max_tokens).toBe(4500);
+    expect(retryBody.messages).toHaveLength(4);
+    expect(retryBody.messages[2]).toEqual({ role: "assistant", content: bad });
+    expect(retryBody.messages[3].role).toBe("user");
+    expect(retryBody.messages[3].content).toContain("至少需要 4 步");
+    expect(retryBody.messages[3].content).toContain("只返回修正后的 JSON");
+    expect(retryBody.messages[3].content).toContain("4~10 步");
+    expect(retryBody.messages[3].content).toContain("done");
+  });
+
+  it("falls back to coerceCoachPlan when the repaired plan is still not strict", async () => {
+    const sloppy = {
+      title: "题".repeat(20),
+      steps: [
+        { say: "字".repeat(48), ops: [{ ...PLAN_TXT }] }, // say too long -> truncated
+        { say: "", ops: [{ ...PLAN_TXT }] }, // invalid step -> skipped
+        { say: "第二句。", ops: [{ ...PLAN_TXT }] },
+        { say: "第三句。", ops: [{ ...PLAN_TXT }] },
+        { say: "第四句。", ops: [{ ...PLAN_TXT }] },
+      ],
+    };
+    const fetchImpl = createFetch(completion("不是 JSON"), completion(JSON.stringify(sloppy)));
+    const result = await requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl });
+    expect(fetchImpl.mock.calls).toHaveLength(2);
+    expect(result.steps).toHaveLength(4);
+    expect(Array.from(result.steps[0].say).length).toBeLessThanOrEqual(40);
+    expect(Array.from(result.title ?? "").length).toBe(16);
+    expect(result.steps[3].done).toBe(true);
+    expect(result.steps[0].done).toBeUndefined();
+  });
+
+  it("rescues a sloppy first plan locally (long says, missing done, trailing commas) without a retry", async () => {
+    const steps = Array.from({ length: 5 }, (_, i) => ({
+      say:
+        i === 0
+          ? "第一句明显超过四十个字的上限，模型经常会写这么长，所以本地截断之后继续使用。"
+          : `第 ${i + 1} 句。`,
+      ops: [{ ...PLAN_TXT }],
+      stage: "试错",
+    }));
+    const raw =
+      "```json\n{\"title\":\"本地修复\",\"steps\":[" +
+      steps.map((item) => JSON.stringify(item)).join(",") +
+      ',],}\n```';
+    const fetchImpl = createFetch(completion(raw));
+    const result = await requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl });
+    expect(fetchImpl.mock.calls).toHaveLength(1);
+    expect(result.title).toBe("本地修复");
+    expect(result.steps).toHaveLength(5);
+    expect(Array.from(result.steps[0].say).length).toBeLessThanOrEqual(40);
+    expect(result.steps[0].done).toBeUndefined();
+    expect(result.steps[4].done).toBe(true);
+  });
+
+  it("salvages the complete steps of a plan truncated mid-JSON", async () => {
+    const full = JSON.stringify(goodPlan(5));
+    const truncated = full.slice(0, full.indexOf("第 5 句") + 1);
+    const fetchImpl = createFetch(completion(truncated));
+    const result = await requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl });
+    expect(fetchImpl.mock.calls).toHaveLength(1);
+    expect(result.steps).toHaveLength(4);
+    expect(result.steps[3].say).toBe("第 4 句讲解。");
+    expect(result.steps[3].done).toBe(true);
+  });
+
+  it("falls back to reasoning_content when content is empty", async () => {
+    const payload = {
+      choices: [
+        {
+          index: 0,
+          finish_reason: "stop",
+          message: { role: "assistant", content: "", reasoning_content: JSON.stringify(goodPlan(4)) },
+        },
+      ],
+    };
+    const fetchImpl = createFetch(jsonResponse(payload));
+    const result = await requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl });
+    expect(fetchImpl.mock.calls).toHaveLength(1);
+    expect(result.steps).toHaveLength(4);
+    expect(result.steps[3].done).toBe(true);
+  });
+
+  it("throws a protocol error when both plan replies are unusable", async () => {
+    const fetchImpl = createFetch(completion("我不会写教案"), completion("还是不会"));
+    const error = await catchError(requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl }));
+    expect(error).toBeInstanceOf(CoachApiError);
+    expect(error.kind).toBe("protocol");
+    expect(error.status).toBe(200);
+    expect(error.message).toBe("整堂课两次都没通过协议校验");
+    expect(error.detail).toContain("找不到合法的 JSON 对象");
+    expect(fetchImpl.mock.calls).toHaveLength(2);
+    expect(describeCoachError(error)).toBe("教练这回合没说合规，再重试一次看看");
+  });
+
+  it("validates settings before fetching and respects abort and timeout", async () => {
+    const badFetch = createFetch(completion(JSON.stringify(goodPlan())));
+    const configError = await catchError(
+      requestCoachPlan({ settings: { ...REMOTE, apiKey: "" }, context: makePlanCtx(), fetchImpl: badFetch }),
+    );
+    expect(configError.kind).toBe("config");
+    expect(badFetch.mock.calls).toHaveLength(0);
+
+    const controller = new AbortController();
+    controller.abort();
+    const abortedFetch = createFetch(completion(JSON.stringify(goodPlan())));
+    const abortError = await catchError(
+      requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), signal: controller.signal, fetchImpl: abortedFetch }),
+    );
+    expect(abortError.kind).toBe("aborted");
+    expect(abortedFetch.mock.calls).toHaveLength(0);
+
+    const hanging = vi.fn(() => new Promise<Response>(() => {})) as unknown as MockFetch;
+    const timeoutError = await catchError(
+      requestCoachPlan({ settings: REMOTE, context: makePlanCtx(), fetchImpl: hanging, timeoutMs: 25 }),
+    );
+    expect(timeoutError.kind).toBe("timeout");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Revision (rewrite from current step) request                         */
+/* ------------------------------------------------------------------ */
+
+describe("requestCoachRevision", () => {
+  const replacement = {
+    title: "合并果子 · 换个讲法",
+    steps: [
+      {
+        say: "换个讲法：先看为什么偏要合小的。",
+        ops: [{ ...PLAN_TXT }],
+        stage: "破局",
+        done: true,
+      },
+    ],
+  };
+
+  it("sends the revision context with 4500 max_tokens and accepts a 1-step replacement", async () => {
+    const fetchImpl = createFetch(completion(JSON.stringify(replacement)));
+    const result = await requestCoachRevision({ settings: REMOTE, context: makeRevisionCtx(), fetchImpl });
+
+    expect(result.title).toBe("合并果子 · 换个讲法");
+    expect(result.steps).toHaveLength(1);
+    expect(result.steps[0].done).toBe(true);
+
+    expect(fetchImpl.mock.calls).toHaveLength(1);
+    const body = JSON.parse(fetchImpl.mock.calls[0][1].body as string) as Record<string, any>;
+    expect(body.max_tokens).toBe(4500);
+    expect(body.messages[0].content).toContain("【改写后续模式】");
+    const user = body.messages[1].content as string;
+    const payloadLine = user.split("\n").find((line: string) => line.startsWith("{") && line.endsWith("}")) ?? "{}";
+    const payload = JSON.parse(payloadLine) as Record<string, any>;
+    expect(payload.step).toBe(3);
+    expect(payload.title).toBe("合并果子 · 贪心");
+    expect(payload.board.elements[0].id).toBe("p2");
+    expect(payload.prefix).toHaveLength(2);
+    expect(payload.prefix[1]).toEqual({ step: 2, stage: "摆数据", say: "再把另外两堆摆上。" });
+    expect(payload.qa_history).toEqual([
+      { question: "为什么不是先合 7 和 9？", answer: "先合大的会多花 3 点代价。" },
+    ]);
+    expect(payload.old_steps).toHaveLength(2);
+    expect(payload.old_steps[0].step).toBe(3);
+    expect(user).toContain("第 3 步");
+    expect(user).toContain("1~10 步");
+  });
+
+  it("fills in a missing trailing done flag locally without a retry", async () => {
+    const reply = JSON.stringify({ steps: [{ say: "改写这一步但漏了收尾标记。", ops: [{ ...PLAN_TXT }] }] });
+    const fetchImpl = createFetch(completion(reply));
+    const result = await requestCoachRevision({ settings: REMOTE, context: makeRevisionCtx(), fetchImpl });
+    expect(fetchImpl.mock.calls).toHaveLength(1);
+    expect(result.steps).toHaveLength(1);
+    expect(result.steps[0].say).toBe("改写这一步但漏了收尾标记。");
+    expect(result.steps[0].done).toBe(true);
+  });
+
+  it("repairs a revision reply that has no steps at all", async () => {
+    const bad = JSON.stringify({ title: "只有标题" });
+    const good = JSON.stringify(replacement);
+    const fetchImpl = createFetch(completion(bad), completion(good));
+    const result = await requestCoachRevision({ settings: REMOTE, context: makeRevisionCtx(), fetchImpl });
+    expect(result.steps[0].done).toBe(true);
+    expect(fetchImpl.mock.calls).toHaveLength(2);
+    const retryBody = JSON.parse(fetchImpl.mock.calls[1][1].body as string);
+    expect(retryBody.max_tokens).toBe(4500);
+    expect(retryBody.messages[3].content).toContain("缺少 steps 字段");
+    expect(retryBody.messages[3].content).toContain("1~10 步");
+    expect(retryBody.messages[3].content).toContain("不要擦 board");
+    expect(retryBody.messages[3].content).toContain("不要尾逗号");
+  });
+
+  it("coerces a sloppy second revision reply", async () => {
+    const sloppy = {
+      steps: [
+        { say: "这半句被截断到四十字以内但依然可用。", ops: [{ ...PLAN_TXT }], done: true },
+        { say: "被裁掉的后续。", ops: [{ ...PLAN_TXT }] },
+        { say: "被裁掉的后续二。", ops: [{ ...PLAN_TXT }] },
+        ...Array.from({ length: 9 }, (_, i) => ({ say: `多余${i}。`, ops: [{ ...PLAN_TXT }] })),
+      ],
+    };
+    const fetchImpl = createFetch(completion("不是 JSON"), completion(JSON.stringify(sloppy)));
+    const result = await requestCoachRevision({ settings: REMOTE, context: makeRevisionCtx(), fetchImpl });
+    expect(result.steps).toHaveLength(10);
+    expect(result.steps[9].done).toBe(true);
+    expect(result.steps[0].done).toBeUndefined();
+  });
+
+  it("throws a protocol error when both revision replies are unusable", async () => {
+    const fetchImpl = createFetch(completion("{}"), completion("还是不行"));
+    const error = await catchError(
+      requestCoachRevision({ settings: REMOTE, context: makeRevisionCtx(), fetchImpl }),
+    );
+    expect(error.kind).toBe("protocol");
+    expect(error.message).toBe("改写内容两次都没通过协议校验");
+    expect(fetchImpl.mock.calls).toHaveLength(2);
   });
 });

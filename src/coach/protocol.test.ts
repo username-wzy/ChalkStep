@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   CoachProtocolError,
+  coerceCoachPlan,
   coerceCoachTurn,
   extractJsonValue,
+  parseCoachPlan,
   parseCoachReply,
 } from "./protocol";
 import type { CoachTurn } from "./types";
@@ -582,5 +584,306 @@ describe("coerceCoachTurn", () => {
         { type: "erase", ids: ["r1"] },
       ],
     });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Full lesson plan & revision                                          */
+/* ------------------------------------------------------------------ */
+
+describe("parseCoachPlan", () => {
+  const step = (say: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    say,
+    ops: [{ type: "add_text", x: 100, y: 100, text: "n", fontSize: 22, color: "#1971c2" }],
+    stage: "试错",
+    ...extra,
+  });
+  const fourSteps = () => [
+    step("先摆出两堆看变化。", { stage: "摆数据" }),
+    step("试着先合最大的两堆。"),
+    step("撞墙了，换个角度。"),
+    step("最后收尾，记住它。", { done: true }),
+  ];
+  const plan = (steps: unknown[], extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ title: "合并果子 · 贪心", steps, ...extra });
+
+  it("accepts a valid 4~10 step plan and keeps title and stage", () => {
+    const res = parseCoachPlan(plan(fourSteps()));
+    expect(res.ok).toBe(true);
+    expect(res.errors).toEqual([]);
+    expect(res.plan?.title).toBe("合并果子 · 贪心");
+    expect(res.plan?.steps).toHaveLength(4);
+    expect(res.plan?.steps[0].stage).toBe("摆数据");
+    expect(res.plan?.steps[0].done).toBeUndefined();
+    expect(res.plan?.steps[3].done).toBe(true);
+    expect(res.plan?.steps[1].stage).toBe("试错");
+  });
+
+  it("extracts the plan from fenced or chatty replies", () => {
+    const body = plan(fourSteps());
+    const fenced = "好的，整堂课如下：\n```json\n" + body + "\n```\n希望有帮助。";
+    expect(parseCoachPlan(fenced).ok).toBe(true);
+    const chatty = "先说思路：{不是 JSON}。\n" + body + "\n以上。";
+    expect(parseCoachPlan(chatty).ok).toBe(true);
+  });
+
+  it("enforces step count bounds in strict mode", () => {
+    const few = parseCoachPlan(plan(fourSteps().slice(0, 3)));
+    expect(few.ok).toBe(false);
+    expect(few.errors.join()).toContain("至少需要 4 步");
+
+    const manySteps = [...Array.from({ length: 10 }, (_, i) => step(`第${i + 1}步。`)), step("多出来的一步。", { done: true })];
+    const many = parseCoachPlan(plan(manySteps));
+    expect(many.ok).toBe(false);
+    expect(many.errors.join()).toContain("最多 10 步");
+  });
+
+  it("validates every step and prefixes the step number", () => {
+    const steps = fourSteps();
+    steps[1] = step("字".repeat(41));
+    const longSay = parseCoachPlan(plan(steps));
+    expect(longSay.ok).toBe(false);
+    expect(longSay.errors.join()).toContain("第 2 步");
+    expect(longSay.errors.join()).toContain("40");
+
+    const threeOps = fourSteps();
+    threeOps[0] = {
+      say: "一笔不够。",
+      ops: [
+        { type: "add_text", x: 1, y: 1, text: "a" },
+        { type: "add_text", x: 2, y: 2, text: "b" },
+        { type: "add_text", x: 3, y: 3, text: "c" },
+      ],
+    };
+    const opsRes = parseCoachPlan(plan(threeOps));
+    expect(opsRes.ok).toBe(false);
+    expect(opsRes.errors.join()).toContain("第 1 步");
+    expect(opsRes.errors.join()).toContain("最多 2");
+
+    const badOp = fourSteps();
+    badOp[2] = { say: "坏操作。", ops: [{ type: "draw_line", x: 1 }] };
+    const badOpRes = parseCoachPlan(plan(badOp));
+    expect(badOpRes.ok).toBe(false);
+    expect(badOpRes.errors.join()).toContain("第 3 步");
+    expect(badOpRes.errors.join()).toContain("无法识别");
+  });
+
+  it("enforces done only on the last step and title length", () => {
+    const earlyDone = fourSteps();
+    earlyDone[1] = { ...step("提前收尾。"), done: true };
+    const early = parseCoachPlan(plan(earlyDone));
+    expect(early.ok).toBe(false);
+    expect(early.errors.join()).toContain("第 2 步不是最后一步");
+
+    const noDone = fourSteps();
+    delete (noDone[3] as Record<string, unknown>).done;
+    const missing = parseCoachPlan(plan(noDone));
+    expect(missing.ok).toBe(false);
+    expect(missing.errors.join()).toContain('最后一步缺少 "done": true');
+
+    const longTitle = parseCoachPlan(plan(fourSteps(), { title: "题".repeat(17) }));
+    expect(longTitle.ok).toBe(false);
+    expect(longTitle.errors.join()).toContain("title 超过 16 字");
+
+    const noTitle = parseCoachPlan(JSON.stringify({ steps: fourSteps() }));
+    expect(noTitle.ok).toBe(true);
+    expect(noTitle.plan?.title).toBeUndefined();
+  });
+
+  it("reports structural errors for non-object replies and bad steps", () => {
+    const notArray = parseCoachPlan(JSON.stringify({ steps: "nope" }));
+    expect(notArray.ok).toBe(false);
+    expect(notArray.errors.join()).toContain("steps 必须是数组");
+
+    const notJson = parseCoachPlan("我不会写 JSON");
+    expect(notJson.ok).toBe(false);
+    expect(notJson.errors.join()).toContain("找不到合法的 JSON 对象");
+
+    const arrayReply = parseCoachPlan(JSON.stringify([step("a"), step("b")]));
+    expect(arrayReply.ok).toBe(false);
+    expect(arrayReply.errors.join()).toContain("找不到合法的 JSON 对象");
+  });
+
+  it("supports revision bounds: 1~10 steps", () => {
+    const options = { minSteps: 1, maxSteps: 10 };
+    const single = parseCoachPlan(plan([step("当前步重写。", { done: true })]), options);
+    expect(single.ok).toBe(true);
+    expect(single.plan?.steps).toHaveLength(1);
+
+    const defaultRejectsSingle = parseCoachPlan(plan([step("只有一步。", { done: true })]));
+    expect(defaultRejectsSingle.ok).toBe(false);
+
+    const empty = parseCoachPlan(JSON.stringify({ steps: [] }), options);
+    expect(empty.ok).toBe(false);
+
+    const eleven = Array.from({ length: 11 }, (_, i) => step(`第${i + 1}步。`));
+    eleven[10] = step("第11步。", { done: true });
+    const tooMany = parseCoachPlan(plan(eleven), options);
+    expect(tooMany.ok).toBe(false);
+    expect(tooMany.errors.join()).toContain("最多 10 步");
+  });
+});
+
+describe("coerceCoachPlan", () => {
+  const goodStep = (say: string, extra: Record<string, unknown> = {}) => ({
+    say,
+    ops: [{ type: "add_text", x: 100, y: 100, text: "n", color: "#1971c2" }],
+    ...extra,
+  });
+
+  it("salvages valid steps, skips broken ones, truncates title/say and moves done to the tail", () => {
+    const raw = {
+      title: "题".repeat(20),
+      steps: [
+        { say: "", ops: goodStep("x").ops }, // empty say -> skipped
+        { say: "坏".repeat(50), ops: goodStep("x").ops }, // truncated say
+        goodStep("第二句。", { done: true }),
+        { say: "没有操作。" }, // no ops -> skipped
+      ],
+    };
+    const plan = coerceCoachPlan(raw, { minSteps: 1 });
+    expect(plan).not.toBeNull();
+    expect(plan?.steps).toHaveLength(2);
+    expect(Array.from(plan?.steps[0].say ?? "").length).toBeLessThanOrEqual(40);
+    expect(plan?.steps[0].done).toBeUndefined();
+    expect(plan?.steps[1].say).toBe("第二句。");
+    expect(plan?.steps[1].done).toBe(true);
+    expect(Array.from(plan?.title ?? "").length).toBe(16);
+  });
+
+  it("forces done:true on the last step and caps the step count", () => {
+    const raw = {
+      steps: [goodStep("一。"), goodStep("二。"), goodStep("三。")],
+    };
+    const plan = coerceCoachPlan(raw, { minSteps: 1, maxSteps: 2 });
+    expect(plan?.steps).toHaveLength(2);
+    expect(plan?.steps[0].done).toBeUndefined();
+    expect(plan?.steps[1].done).toBe(true);
+
+    const noDone = coerceCoachPlan({ steps: [goodStep("只有一步。")] }, { minSteps: 1 });
+    expect(noDone?.steps[0].done).toBe(true);
+  });
+
+  it("returns null when nothing usable can be recovered", () => {
+    expect(coerceCoachPlan("not json", { minSteps: 1 })).toBeNull();
+    expect(coerceCoachPlan("[]", { minSteps: 1 })).toBeNull();
+    expect(coerceCoachPlan({ steps: [] }, { minSteps: 1 })).toBeNull();
+    expect(coerceCoachPlan({ steps: [{ say: "坏" }] }, { minSteps: 1 })).toBeNull();
+  });
+
+  it("accepts raw JSON strings as input", () => {
+    const raw = JSON.stringify({ steps: [goodStep("从字符串修复。", { done: true })] });
+    const plan = coerceCoachPlan(raw, { minSteps: 1 });
+    expect(plan?.steps[0].say).toBe("从字符串修复。");
+    expect(plan?.steps[0].done).toBe(true);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Lenient JSON repair, tolerant ops and truncated-plan salvage         */
+/* ------------------------------------------------------------------ */
+
+describe("lenient JSON handling and plan salvage", () => {
+  const okStep = (say: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    say,
+    ops: [{ type: "add_text", x: 100, y: 100, text: "n", color: "#1971c2" }],
+    ...extra,
+  });
+
+  it("accepts trailing commas, raw newlines inside strings and full-width structural punctuation", () => {
+    const trailing =
+      '{"say":"先看这里","ops":[{"type":"add_rect","x":100,"y":100,"w":160,"h":70,"color":"#1971c2",},],}';
+    const res = parseCoachReply(trailing);
+    expect(res.ok).toBe(true);
+    expect(res.turn?.ops).toHaveLength(1);
+
+    const rawNewline = '{"say":"换行","ops":[{"type":"add_text","x":10,"y":20,"text":"第一行\n第二行"}]}';
+    const nl = parseCoachReply(rawNewline.replace("\\n", "\n"));
+    expect(nl.ok).toBe(true);
+    expect((nl.turn?.ops[0] as { text?: string }).text).toBe("第一行\n第二行");
+
+    const fullWidth = "｛“say”：“好”，“ops”：[｛“type”：“add_text”，“x”：10，“y”：20，“text”：“嗯”｝]｝";
+    const fw = parseCoachReply(fullWidth);
+    expect(fw.ok).toBe(true);
+    expect(fw.turn?.say).toBe("好");
+  });
+
+  it("skips a stray valid JSON object in prose and finds the real plan", () => {
+    const steps = [1, 2, 3, 4].map((n) => okStep(`第${n}句。`, n === 4 ? { done: true } : {}));
+    const raw = "先想一下草稿 {}。\n" + JSON.stringify({ steps });
+    const res = parseCoachPlan(raw);
+    expect(res.ok).toBe(true);
+    expect(res.plan?.steps).toHaveLength(4);
+  });
+
+  it("coerces trailing-comma, long-say, wrapped and bare-array plans", () => {
+    const steps = [1, 2, 3, 4, 5].map((n) =>
+      okStep(
+        n === 1
+          ? "这第一句话明显超过了四十个字的上限，所以必须被截断之后才能继续使用。"
+          : `第${n}句。`,
+        n === 5 ? { done: true } : {},
+      ),
+    );
+    const trailing = '{"title":"小标题","steps":[' + steps.map((item) => JSON.stringify(item)).join(",") + ',],}';
+    const plan1 = coerceCoachPlan(trailing, { minSteps: 4 });
+    expect(plan1?.steps).toHaveLength(5);
+    expect(Array.from(plan1?.steps[0].say ?? "").length).toBeLessThanOrEqual(40);
+    expect(plan1?.steps[4].done).toBe(true);
+    expect(plan1?.steps[0].done).toBeUndefined();
+
+    const wrapped = JSON.stringify({ title: "外包装", plan: { steps } });
+    const plan2 = coerceCoachPlan(wrapped, { minSteps: 4 });
+    expect(plan2?.steps).toHaveLength(5);
+    expect(plan2?.title).toBe("外包装");
+
+    const bareArray = JSON.stringify(steps);
+    expect(parseCoachPlan(bareArray).ok).toBe(false);
+    const plan3 = coerceCoachPlan(bareArray, { minSteps: 4 });
+    expect(plan3?.steps).toHaveLength(5);
+    expect(plan3?.steps[4].done).toBe(true);
+  });
+
+  it("recovers complete steps from a plan truncated mid-JSON", () => {
+    const steps = [1, 2, 3, 4, 5].map((n) => okStep(`第${n}句讲清楚。`, n === 5 ? { done: true } : {}));
+    const full = JSON.stringify({ title: "截断测试", steps });
+    const truncated = full.slice(0, full.indexOf("第5句") + 1);
+    const plan = coerceCoachPlan(truncated, { minSteps: 4 });
+    expect(plan).not.toBeNull();
+    expect(plan?.title).toBe("截断测试");
+    expect(plan?.steps).toHaveLength(4);
+    expect(plan?.steps[3].say).toBe("第4句讲清楚。");
+    expect(plan?.steps[3].done).toBe(true);
+  });
+
+  it("requires at least minSteps usable steps when coercing a plan", () => {
+    const three = JSON.stringify({
+      steps: [1, 2, 3].map((n) => okStep(`第${n}句。`, n === 3 ? { done: true } : {})),
+    });
+    expect(coerceCoachPlan(three, { minSteps: 4 })).toBeNull();
+    expect(coerceCoachPlan(three, { minSteps: 1 })?.steps).toHaveLength(3);
+  });
+
+  it("tolerates op aliases and single-object ops, with stricter rules for strict parsing", () => {
+    const alias = coerceCoachTurn({
+      say: "别名",
+      ops: { type: "rect", x: 10, y: 20, width: 120, height: 60, text: "2" },
+    });
+    expect(alias?.ops).toEqual([{ type: "add_rect", x: 10, y: 20, w: 120, h: 60, text: "2" }]);
+
+    const aliasStrict = parseCoachReply(
+      json({ say: "别名", ops: [{ type: "rect", x: 10, y: 20, width: 120, height: 60 }] }),
+    );
+    expect(aliasStrict.ok).toBe(true);
+    expect(aliasStrict.warnings.join()).toContain("add_rect");
+    expect(aliasStrict.warnings.join()).toContain("width");
+
+    const singleStrict = parseCoachReply(json({ say: "单个", ops: rect }));
+    expect(singleStrict.ok).toBe(false);
+    const singleCoerced = coerceCoachTurn({ say: "单个", ops: rect });
+    expect(singleCoerced?.ops).toEqual([{ type: "add_rect", x: 100, y: 100, w: 160, h: 70 }]);
+
+    const textFallback = coerceCoachTurn({ say: "写字", ops: [{ type: "add_text", text: "没坐标" }] });
+    expect(textFallback?.ops).toEqual([{ type: "add_text", x: 80, y: 80, text: "没坐标" }]);
   });
 });

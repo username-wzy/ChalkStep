@@ -1,6 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { buildCoachMessages, buildCoachUserPrompt, buildSystemPrompt } from "./prompt";
-import type { ChatImagePart, ChatTextPart, CoachRequestContext } from "./types";
+import {
+  buildCoachMessages,
+  buildCoachUserPrompt,
+  buildPlanMessages,
+  buildPlanUserPrompt,
+  buildRevisionMessages,
+  buildRevisionUserPrompt,
+  buildSystemPrompt,
+} from "./prompt";
+import type {
+  ChatImagePart,
+  ChatTextPart,
+  CoachPlanRequestContext,
+  CoachRequestContext,
+  CoachRevisionRequestContext,
+} from "./types";
 
 function extractPayload(prompt: string): Record<string, any> {
   const line = prompt.split("\n").find((entry) => entry.startsWith("{") && entry.includes('"phase"'));
@@ -261,5 +275,194 @@ describe("buildCoachMessages", () => {
     const parts = messages[1].content as Array<ChatTextPart | ChatImagePart>;
     expect(extractPayload((parts[0] as ChatTextPart).text).image_attached).toBe(true);
     expect((parts[0] as ChatTextPart).text).toContain("已附上当前画板截图");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Plan & revision prompts                                              */
+/* ------------------------------------------------------------------ */
+
+function extractAnyJsonLine(prompt: string): Record<string, any> {
+  const line = prompt.split("\n").find((entry) => entry.startsWith("{") && entry.endsWith("}"));
+  expect(line).toBeTruthy();
+  return JSON.parse(line as string) as Record<string, any>;
+}
+
+describe("buildSystemPrompt: plan and revision", () => {
+  const plan = buildSystemPrompt("plan");
+  const revision = buildSystemPrompt("revision");
+
+  it("plan mode asks for the whole lesson in one JSON object", () => {
+    expect(plan).toContain("【整堂备课模式】");
+    expect(plan).toContain("4~10 步");
+    expect(plan).toContain('"steps"');
+    expect(plan).toContain('"title"');
+    expect(plan).toContain('最后一步带 "done": true');
+    expect(plan).toContain("痛点");
+    expect(plan).toContain("试错");
+    expect(plan).toContain("转向");
+    expect(plan).toContain("≤40");
+    expect(plan).toContain("1000×600");
+    expect(plan).toContain("安全边距 40");
+    for (const type of ["add_rect", "add_ellipse", "add_arrow", "add_text", "erase"]) {
+      expect(plan).toContain(`"type":"${type}"`);
+    }
+    for (const color of ["#1e1e1e", "#1971c2", "#0c8599", "#2f9e44", "#e8590c", "#5f3dc4", "#e03131", "#f08c00"]) {
+      expect(plan).toContain(color);
+    }
+    expect(plan).toContain("显然");
+    expect(plan).not.toContain("【答疑模式】");
+    expect(plan).not.toContain("【主线模式】");
+    expect(plan.length).toBeGreaterThanOrEqual(600);
+    expect(plan.length).toBeLessThanOrEqual(2800);
+  });
+
+  it("revision mode keeps the confirmed prefix untouched and uses Q&A + old steps", () => {
+    expect(revision).toContain("【改写后续模式】");
+    expect(revision).toContain("当前步");
+    expect(revision).toContain("1~10 步");
+    expect(revision).toContain("prefix");
+    expect(revision).toContain("qa_history");
+    expect(revision).toContain("old_steps");
+    expect(revision).toContain("board");
+    expect(revision).toContain("不要重讲 prefix");
+    expect(revision).toContain("不要试图 erase board");
+    expect(revision).toContain("最后一步带 \"done\": true");
+    expect(revision).toContain("1000×600");
+    expect(revision).not.toContain("【答疑模式】");
+    expect(revision).not.toContain("【整堂备课模式】");
+    expect(revision.length).toBeGreaterThanOrEqual(600);
+    expect(revision.length).toBeLessThanOrEqual(2800);
+  });
+
+  it("qa prompt only reasons about the current step (no future spoilers)", () => {
+    const qa = buildSystemPrompt("qa");
+    expect(qa).toContain("不要猜测或剧透");
+    expect(qa).toContain("没有后续步骤");
+    expect(qa).toContain("只回答 question");
+  });
+});
+
+describe("buildPlanUserPrompt & buildPlanMessages", () => {
+  it("serialises the problem and the one-shot rules", () => {
+    const ctx: CoachPlanRequestContext = { problem: "合并果子：每次合并两堆，求最小总代价。" };
+    const prompt = buildPlanUserPrompt(ctx);
+    const payload = extractAnyJsonLine(prompt);
+    expect(payload.problem).toBe(ctx.problem);
+    expect(payload.board).toEqual({ width: 1000, height: 600, elements: [] });
+    expect(prompt).toContain("一次备完整堂课");
+    expect(prompt).toContain("4~10 步");
+    expect(prompt).toContain('"done": true');
+    // no step-by-step phase context leaks into a plan request
+    expect(payload).not.toHaveProperty("phase");
+    expect(payload).not.toHaveProperty("question");
+    expect(payload).not.toHaveProperty("red_marks");
+  });
+
+  it("truncates over-long problems", () => {
+    const prompt = buildPlanUserPrompt({ problem: "题".repeat(2000) });
+    const payload = extractAnyJsonLine(prompt);
+    expect(Array.from(payload.problem as string).length).toBeLessThanOrEqual(1201);
+  });
+
+  it("builds [system(plan), user] messages", () => {
+    const messages = buildPlanMessages({ problem: "两数之和" });
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toEqual({ role: "system", content: buildSystemPrompt("plan") });
+    expect(messages[1].role).toBe("user");
+    expect(typeof messages[1].content).toBe("string");
+    expect(messages[1].content as string).toContain("两数之和");
+  });
+});
+
+describe("buildRevisionUserPrompt & buildRevisionMessages", () => {
+  function makeRevisionCtx(overrides: Partial<CoachRevisionRequestContext> = {}): CoachRevisionRequestContext {
+    return {
+      problem: "合并果子：每次合并两堆，求最小总代价。",
+      title: "合并果子 · 贪心",
+      step: 3,
+      board: {
+        width: 1000,
+        height: 600,
+        elements: [
+          { id: "p2", type: "rect", x: 64, y: 170, w: 98, h: 76, text: "2", color: "#1971c2" },
+          { id: "p4", type: "rect", x: 226, y: 170, w: 98, h: 76, text: "4", color: "#1971c2" },
+        ],
+      },
+      prefix: Array.from({ length: 14 }, (_, i) => ({
+        step: i + 1,
+        stage: "摆数据",
+        say: `前缀第${i + 1}句`,
+      })),
+      qaHistory: [1, 2, 3, 4, 5].map((n) => ({ question: `q${n}`, answer: `a${n}` })),
+      oldSteps: Array.from({ length: 14 }, (_, i) => ({
+        step: i + 3,
+        stage: "试错",
+        say: `旧步骤${i + 3}：` + "旧".repeat(100),
+      })),
+      ...overrides,
+    };
+  }
+
+  it("serialises step, base board, prefix, QA history and old steps", () => {
+    const ctx = makeRevisionCtx();
+    const prompt = buildRevisionUserPrompt(ctx);
+    const payload = extractAnyJsonLine(prompt);
+
+    expect(Object.keys(payload)).toEqual(
+      expect.arrayContaining(["problem", "title", "step", "board", "prefix", "qa_history", "old_steps"]),
+    );
+    expect(payload.problem).toBe(ctx.problem);
+    expect(payload.title).toBe("合并果子 · 贪心");
+    expect(payload.step).toBe(3);
+    expect(payload.board).toEqual(ctx.board);
+    expect(payload.prefix).toHaveLength(12);
+    expect(payload.prefix[0]).toEqual({ step: 1, stage: "摆数据", say: "前缀第1句" });
+    expect(prompt).not.toContain("前缀第13句");
+    expect(payload.qa_history).toHaveLength(4);
+    expect(payload.qa_history[0]).toEqual({ question: "q2", answer: "a2" });
+    expect(payload.qa_history[3]).toEqual({ question: "q5", answer: "a5" });
+    expect(prompt).not.toContain('"q1"');
+    expect(payload.old_steps).toHaveLength(12);
+    expect(payload.old_steps[0].step).toBe(3);
+    expect(Array.from(payload.old_steps[0].say as string).length).toBeLessThanOrEqual(81);
+
+    expect(prompt).toContain("第 3 步");
+    expect(prompt).toContain("1~10 步");
+    expect(prompt).toContain("不要重讲、不要擦");
+    expect(prompt).toContain('最后一步带 "done": true');
+  });
+
+  it("handles a missing title and empty prefix / QA history", () => {
+    const ctx = makeRevisionCtx({ title: undefined, prefix: [], qaHistory: [], step: 1 });
+    const prompt = buildRevisionUserPrompt(ctx);
+    const payload = extractAnyJsonLine(prompt);
+    expect(payload.title).toBeNull();
+    expect(payload.prefix).toEqual([]);
+    expect(payload.qa_history).toEqual([]);
+    expect(payload.step).toBe(1);
+    expect(prompt).toContain("第 1 步");
+  });
+
+  it("truncates long problem and step summaries", () => {
+    const ctx = makeRevisionCtx({
+      problem: "题".repeat(2000),
+      prefix: [{ step: 1, stage: "很长的阶段名字超过十六个字", say: "句".repeat(200) }],
+      oldSteps: [{ step: 4, say: "旧".repeat(200) }],
+    });
+    const payload = extractAnyJsonLine(buildRevisionUserPrompt(ctx));
+    expect(Array.from(payload.problem as string).length).toBeLessThanOrEqual(1201);
+    expect(Array.from(payload.prefix[0].say as string).length).toBeLessThanOrEqual(81);
+    expect(Array.from(payload.prefix[0].stage as string).length).toBeLessThanOrEqual(17);
+    expect(Array.from(payload.old_steps[0].say as string).length).toBeLessThanOrEqual(81);
+  });
+
+  it("builds [system(revision), user] messages", () => {
+    const messages = buildRevisionMessages(makeRevisionCtx());
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toEqual({ role: "system", content: buildSystemPrompt("revision") });
+    expect(messages[1].role).toBe("user");
+    expect(typeof messages[1].content).toBe("string");
+    expect(messages[1].content as string).toContain("合并果子");
   });
 });
